@@ -155,7 +155,8 @@ impl<'a> TrackView<'a> {
             .into_iter()
             .flatten()
         {
-            if !pcm.iter().all(|x| x.abs() <= 16.0) {
+            // A branch-free reduction lets the compiler check several samples at once.
+            if !pcm.iter().fold(true, |valid, x| valid & (x.abs() <= 16.0)) {
                 return Err(Error::InvalidPcm);
             }
         }

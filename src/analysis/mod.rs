@@ -15,6 +15,7 @@ pub use rhythm::Rhythm;
 use crate::{Context, Error, TrackView};
 use ebur128::{EbuR128, Mode};
 use spectrum::Spectrum;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -57,10 +58,10 @@ pub struct Analyzed<'a> {
     pub(crate) track: TrackView<'a>,
     pub(crate) side: Boundary,
     pub(crate) hop: usize,
-    pub(crate) blocks: Vec<Block>,
+    pub(crate) blocks: Arc<Vec<Block>>,
     pub(crate) info: Summary,
     #[cfg(feature = "ai")]
-    predicted_vocals: Option<std::sync::Arc<[f32]>>,
+    predicted_vocals: Option<Arc<Vec<f32>>>,
 }
 
 impl Analyzed<'_> {
@@ -74,7 +75,7 @@ impl Analyzed<'_> {
     pub(crate) fn vocals(&self) -> Option<&[f32]> {
         let vocals = self.track.vocals;
         #[cfg(feature = "ai")]
-        let vocals = vocals.or(self.predicted_vocals.as_deref());
+        let vocals = vocals.or(self.predicted_vocals.as_deref().map(Vec::as_slice));
         vocals
     }
 
@@ -123,6 +124,12 @@ impl Analyzer {
         if context.expired() {
             return Ok(None);
         }
+        #[cfg(feature = "ai")]
+        let key = self.inference.key(track);
+        #[cfg(feature = "ai")]
+        if let Some(cached) = key.and_then(|key| self.inference.recall(key, track, side)) {
+            return Ok(Some(cached));
+        }
         let hop = format.ms(10);
         let channels = format.channels();
         let mut blocks = Vec::with_capacity(frames.div_ceil(hop));
@@ -148,13 +155,10 @@ impl Analyzer {
         if max_rms > 1e-6 {
             let mono = downmix(track, &mut self.mono);
             #[cfg(feature = "ai")]
-            if frames >= format.ms(1000) {
-                prediction = self.inference.predict(track, mono, side, context)?;
+            if let Some(key) = key {
+                prediction = self.inference.predict(key, track, mono, side, context)?;
                 if context.expired() {
                     return Ok(None);
-                }
-                if let Some(cached) = prediction.as_ref().and_then(|p| p.recall(track, side)) {
-                    return Ok(Some(cached));
                 }
             }
             let spectrum = self
@@ -213,7 +217,7 @@ impl Analyzer {
             track,
             side,
             hop,
-            blocks,
+            blocks: Arc::new(blocks),
             info,
             #[cfg(feature = "ai")]
             predicted_vocals: prediction.as_ref().and_then(|p| p.vocals.clone()),

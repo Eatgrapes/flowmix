@@ -13,15 +13,16 @@ pub(crate) enum Inference {
 pub(crate) struct Models {
     beats: NeuralBeats,
     separator: VocalSeparator,
-    head: Option<Prediction>,
-    tail: Option<Prediction>,
+    cache: [Option<Prediction>; 2],
 }
 
+type Key = (Format, u64, usize, u128);
+
 pub(super) struct Prediction {
-    key: (Format, u64, usize, u128),
+    key: Key,
     beats: Option<Vec<Beat>>,
-    pub(super) vocals: Option<Arc<[f32]>>,
-    descriptors: Option<(Vec<Block>, Summary)>,
+    pub(super) vocals: Option<Arc<Vec<f32>>>,
+    descriptors: Option<(Arc<Vec<Block>>, Summary)>,
 }
 
 impl Prediction {
@@ -31,18 +32,6 @@ impl Prediction {
             return false;
         }
         track.beats.is_empty() && track.vocals.is_none() && track.drums.is_none()
-    }
-
-    pub(super) fn recall<'a>(&self, track: TrackView<'a>, side: Boundary) -> Option<Analyzed<'a>> {
-        let (blocks, info) = self.descriptors.as_ref()?;
-        Self::plain(track).then(|| Analyzed {
-            track,
-            side,
-            hop: track.format.ms(10),
-            blocks: blocks.clone(),
-            info: info.clone(),
-            predicted_vocals: self.vocals.clone(),
-        })
     }
 
     pub(super) fn remember(&mut self, analyzed: &Analyzed<'_>) {
@@ -58,7 +47,7 @@ impl Prediction {
             } else {
                 track.beats
             },
-            vocals: track.vocals.or(self.vocals.as_deref()),
+            vocals: track.vocals.or(self.vocals.as_deref().map(Vec::as_slice)),
             ..track
         }
     }
@@ -75,19 +64,52 @@ impl Inference {
         Ok(Self::Loaded(Box::new(Models {
             beats,
             separator,
-            head: None,
-            tail: None,
+            cache: [None, None],
         })))
+    }
+
+    pub(super) fn key(&self, track: TrackView<'_>) -> Option<Key> {
+        if matches!(self, Self::Off)
+            || track.frames() < track.format.ms(1000)
+            || (!track.beats.is_empty() && track.vocals.is_some())
+        {
+            return None;
+        }
+        // Decoders reuse buffers. Fingerprint all samples without retaining a PCM copy.
+        let hash = xxhash_rust::xxh3::xxh3_128(bytemuck::cast_slice(track.samples));
+        Some((track.format, track.start, track.frames(), hash))
+    }
+
+    pub(super) fn recall<'a>(
+        &self,
+        key: Key,
+        track: TrackView<'a>,
+        side: Boundary,
+    ) -> Option<Analyzed<'a>> {
+        let Self::Loaded(models) = self else {
+            return None;
+        };
+        let prediction = models.cache[side as usize].as_ref()?;
+        let (blocks, info) = prediction.descriptors.as_ref()?;
+        (prediction.key == key && Prediction::plain(track)).then(|| Analyzed {
+            track,
+            side,
+            hop: track.format.ms(10),
+            blocks: Arc::clone(blocks),
+            info: info.clone(),
+            predicted_vocals: prediction.vocals.clone(),
+        })
     }
 
     pub(super) fn predict(
         &mut self,
+        key: Key,
         track: TrackView<'_>,
         mono: &[f32],
         side: Boundary,
         context: Context,
     ) -> Result<Option<&mut Prediction>, Error> {
-        if context.expired() || (!track.beats.is_empty() && track.vocals.is_some()) {
+        if context.expired() {
             return Ok(None);
         }
         if matches!(self, Self::Auto) {
@@ -102,13 +124,7 @@ impl Inference {
         let Self::Loaded(models) = self else {
             return Ok(None);
         };
-        // Decoders reuse buffers. Fingerprint all samples without retaining a PCM copy.
-        let hash = xxhash_rust::xxh3::xxh3_128(bytemuck::cast_slice(track.samples));
-        let key = (track.format, track.start, track.frames(), hash);
-        let slot = match side {
-            Boundary::Head => &mut models.head,
-            Boundary::Tail => &mut models.tail,
-        };
+        let slot = &mut models.cache[side as usize];
         if slot.as_ref().is_some_and(|p| p.key != key) {
             *slot = None;
         }
@@ -126,7 +142,7 @@ impl Inference {
             prediction.beats = Some(beats?);
         }
         if track.vocals.is_none() && prediction.vocals.is_none() && !context.expired() {
-            prediction.vocals = models.separator.separate(track, context)?.map(Into::into);
+            prediction.vocals = models.separator.separate(track, context)?.map(Arc::new);
         }
         Ok(Some(prediction))
     }
