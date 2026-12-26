@@ -193,10 +193,38 @@ fn refine_grid(grid: &mut Vec<Beat>, track: TrackView<'_>) {
         i += 1;
     }
 
-    // Beat This! reports 20 ms ticks. Fit phase and tempo together, but keep
-    // the original timing when deviations exceed the model's timing jitter.
-    if beats.len() < 8 || (beats.len() < 12 && beats.iter().filter(|b| b.downbeat).count() < 3) {
+    if let Cow::Owned(mut filtered) = beats {
+        if fit_grid(&mut filtered, track) {
+            *grid = filtered;
+        }
         return;
+    }
+    if fit_grid(grid, track) || grid.len() < 16 || grid.iter().filter(|b| b.downbeat).count() < 4 {
+        return;
+    }
+
+    // An irregular pickup or release can spoil a stable multi-bar fit. Keep
+    // those notes at their original times and fit only from a real downbeat.
+    let gap = track.format.ms(40) as u64;
+    if let Some(first @ 1..=3) = grid.iter().position(|b| b.downbeat)
+        && grid[first].frame - grid[first - 1].frame > gap
+        && fit_grid(&mut grid[first..], track)
+    {
+        return;
+    }
+    if let Some(last) = grid.iter().rposition(|b| b.downbeat)
+        && (1..=3).contains(&(grid.len() - 1 - last))
+        && grid[last + 1].frame - grid[last].frame > gap
+    {
+        fit_grid(&mut grid[..=last], track);
+    }
+}
+
+// Beat This! reports 20 ms ticks. Fit phase and tempo together, but keep
+// the original timing when deviations exceed the model's timing jitter.
+fn fit_grid(beats: &mut [Beat], track: TrackView<'_>) -> bool {
+    if beats.len() < 8 || (beats.len() < 12 && beats.iter().filter(|b| b.downbeat).count() < 3) {
+        return false;
     }
     let n = beats.len() as f64;
     let center = (n - 1.0) * 0.5;
@@ -214,18 +242,16 @@ fn refine_grid(grid: &mut Vec<Beat>, track: TrackView<'_>) {
     for (i, beat) in beats.iter().enumerate() {
         let delta = (beat.frame - track.start) as f64 - fit(i);
         if delta.abs() > 2.0 * tick {
-            return;
+            return false;
         }
         error += delta * delta;
     }
     if error > n * tick * tick {
-        return;
+        return false;
     }
-    if let Cow::Owned(filtered) = beats {
-        *grid = filtered;
-    }
-    for (i, beat) in grid.iter_mut().enumerate() {
+    for (i, beat) in beats.iter_mut().enumerate() {
         let frame = fit(i).round().clamp(0.0, (track.frames() - 1) as f64);
         beat.frame = track.start + frame as u64;
     }
+    true
 }
