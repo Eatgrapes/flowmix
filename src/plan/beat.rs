@@ -14,19 +14,15 @@ fn grid(analysis: &Analyzed<'_>) -> Option<Vec<Beat>> {
     let tolerance = track.format.ms(32) as u64;
     let period =
         (60.0 * f64::from(track.format.sample_rate()) / f64::from(rhythm.bpm())).round() as u64;
-    if grid[0].frame - track.start <= tolerance {
-        grid[0].frame = track.start;
-    }
     let last = grid.len() - 1;
     let tail = track.end() - grid[last].frame;
-    if tail <= tolerance {
-        grid[last].frame = track.end();
-    } else if tail.abs_diff(period) <= tolerance {
+    // Preserve real pickups. Only extrapolate a missing final grid point.
+    if tail.abs_diff(period) <= tolerance && tail + 1 >= period {
         let downbeat = rhythm
             .beats_per_bar()
             .is_some_and(|m| grid.len() >= m && grid[grid.len() - m].downbeat);
         grid.push(Beat {
-            frame: track.end(),
+            frame: grid[last].frame + period.min(tail),
             downbeat,
         });
     }
@@ -88,9 +84,6 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
             continue;
         }
         let bend = 2.0 * (da - db) / (da + db);
-        if !stable(&ba, span, bend) || !stable(&bb, span, bend) {
-            continue;
-        }
         // Ignore sub-hop jitter shared by both beat grids. Re-synthesizing
         // two already synchronized recordings only adds phase errors.
         let same = ba
@@ -100,7 +93,7 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
         let timeline = if same {
             Timeline::overlap(lead + ba[n].min(bb[n]) + trail)
         } else {
-            if !cfg!(feature = "stretch") {
+            if !cfg!(feature = "stretch") || !stable(&ba, span, bend) || !stable(&bb, span, bend) {
                 continue;
             }
             let clock = |beats: &mut Vec<usize>| Clock {
@@ -141,10 +134,9 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
 
 fn stable(beats: &[usize], span: usize, bend: f64) -> bool {
     let n = (beats.len() - 1) as f64;
-    beats.windows(2).enumerate().all(|(i, p)| {
-        let x = (i as f64 + 0.5) / n;
-        let speed = 1.0 + bend * (x * x * (3.0 - 2.0 * x) - 0.5);
-        let ratio = (p[1] - p[0]) as f64 * n / span as f64 * speed;
-        (0.968..=1.032).contains(&ratio)
+    let swing = bend.abs() * 0.5;
+    beats.windows(2).all(|p| {
+        let ratio = (p[1] - p[0]) as f64 * n / span as f64;
+        ratio * (1.0 - swing) >= 0.968 && ratio * (1.0 + swing) <= 1.032
     })
 }

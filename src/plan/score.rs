@@ -49,9 +49,8 @@ pub(super) fn overlap(
     let open = (loud_overlap / count).min(1.0);
     let swap = bass > 0.16 * count && duration >= 0.8;
     let exposed = (duration / 1.4).min(1.0);
-    let risk =
-        (1.1 * voices + 0.88 * harmony + 0.42 * collisions + if swap { 0.06 } else { 0.34 } * bass)
-            / count;
+    let bass_cost = bass * if swap { 0.06 } else { 0.34 };
+    let risk = (1.1 * voices + 0.88 * harmony + 0.42 * collisions + bass_cost) / count;
     let rhythmic = match (&pair.a.info.rhythm, &pair.b.info.rhythm) {
         (Some(a), Some(b)) if strategy != Strategy::BeatMatch => {
             let mismatch = ((a.bpm() / b.bpm() - 1.0).abs() * 10.0).min(1.0);
