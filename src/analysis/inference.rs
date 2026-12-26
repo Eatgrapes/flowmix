@@ -109,15 +109,15 @@ impl Inference {
             Boundary::Head => &mut models.head,
             Boundary::Tail => &mut models.tail,
         };
-        if slot.as_ref().is_none_or(|p| p.key != key) {
-            *slot = Some(Prediction {
-                key,
-                beats: None,
-                vocals: None,
-                descriptors: None,
-            });
+        if slot.as_ref().is_some_and(|p| p.key != key) {
+            *slot = None;
         }
-        let prediction = slot.as_mut().unwrap();
+        let prediction = slot.get_or_insert_with(|| Prediction {
+            key,
+            beats: None,
+            vocals: None,
+            descriptors: None,
+        });
         if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
             let beats = models.beats.detect_mono(track, mono, context);
             if context.expired() {

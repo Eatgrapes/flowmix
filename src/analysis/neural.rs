@@ -29,6 +29,7 @@ impl Model for WindowModel {
         };
         ensure!(!self.context.expired(), "beat analysis deadline reached");
         let suffix = self.boundary
+            && self.attention.is_some()
             && input.shape == [1, CHUNK, BINS]
             && input.data[..BORDER * BINS].iter().any(|&x| x != 0.0)
             && input.data[(CHUNK - BORDER) * BINS..]

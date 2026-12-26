@@ -16,14 +16,11 @@ impl Network {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let model =
             Model::load_file(path).with_context(|| format!("loading {}", path.display()))?;
-        let decoder = (|| {
-            Some([
-                model.find_node("/Concat_8_output_0")?,
-                model.find_node("/conv1/Conv_output_0")?,
-                model.find_node("/conv/Conv_output_0")?,
-                model.find_node("/Transpose_output_0")?,
-            ])
-        })();
+        ensure!(
+            model.input_ids().len() == 1 && model.output_ids().len() == 1,
+            "expected a single-input, single-output Spleeter model"
+        );
+        let decoder = decoder_nodes(&model);
         Ok(Self { model, decoder })
     }
 
@@ -102,4 +99,13 @@ impl Network {
         }
         Ok(mask)
     }
+}
+
+fn decoder_nodes(model: &Model) -> Option<[NodeId; 4]> {
+    Some([
+        model.find_node("/Concat_8_output_0")?,
+        model.find_node("/conv1/Conv_output_0")?,
+        model.find_node("/conv/Conv_output_0")?,
+        model.find_node("/Transpose_output_0")?,
+    ])
 }
