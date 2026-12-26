@@ -133,8 +133,7 @@ pub(super) fn detect(track: TrackView<'_>, blocks: &[Block], hop: usize) -> Opti
         .max_by(|a, b| a.1.total_cmp(b.1))?
         .0 as f64;
     let mut period = lag as f64;
-    // Regress against unquantized onset positions. This removes accumulated
-    // 10 ms hop error on long windows and on fractional tempos.
+    // A fractional period avoids accumulating one hop of drift per bar.
     let mut matched = Vec::new();
     for radius in [0.18, 0.085, 0.06] {
         matched.clear();
@@ -176,10 +175,23 @@ pub(super) fn detect(track: TrackView<'_>, blocks: &[Block], hop: usize) -> Opti
     if confidence < 0.4 {
         return None;
     }
+    // An onset is measured over a hop, not at its left edge. Snap a periodic
+    // fit touching both ends as a whole instead of shortening its first beat.
+    phase = (phase + 0.5).rem_euclid(period);
+    if phase > period - 2.0 {
+        phase -= period;
+    }
+    let extent = track.frames() as f64 / hop as f64;
+    let beat_count = ((extent - phase) / period).round();
+    if phase.abs() <= 1.5 && (beat_count * period - extent).abs() <= 1.5 {
+        phase = 0.0;
+        period = extent / beat_count;
+    }
     let mut beats = Vec::new();
-    let mut index = (-phase / period).ceil() as i32;
-    while (phase + index as f64 * period) * hop as f64 <= track.frames() as f64 {
-        let frame = ((phase + index as f64 * period) * hop as f64).round() as u64;
+    let mut index = 0;
+    while phase + index as f64 * period <= extent + 1.5 {
+        let frame = (phase + index as f64 * period) * hop as f64;
+        let frame = frame.round().clamp(0.0, track.frames() as f64) as u64;
         beats.push(Beat {
             frame: track.start + frame,
             downbeat: false,
@@ -205,12 +217,19 @@ fn accents(beats: &mut [Beat], start: u64, hop: usize, blocks: &[Block]) -> Opti
         let mut counts = [0; 4];
         for (i, beat) in beats.iter().enumerate() {
             let idx = (beat.frame - start) as usize / hop;
+            // A synthetic grid endpoint is useful for alignment, not accent evidence.
+            if idx + 2 >= blocks.len() {
+                continue;
+            }
             let energy = blocks[idx.saturating_sub(2)..(idx + 5).min(blocks.len())]
                 .iter()
                 .map(|b| b.rms * (1.0 + b.bass))
                 .fold(0.0, f32::max);
             groups[i % meter] += energy;
             counts[i % meter] += 1;
+        }
+        if counts[..meter].iter().any(|&n| n < 3) {
+            continue;
         }
         for i in 0..meter {
             groups[i] /= counts[i] as f32;

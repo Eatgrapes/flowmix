@@ -145,7 +145,10 @@ impl Analyzer {
             Boundary::Head => blocks.iter().take_while(quiet).count(),
             Boundary::Tail => blocks.iter().rev().take_while(quiet).count(),
         };
-        let quiet_frames = (quiet_blocks * hop).min(frames);
+        let quiet_frames = match side {
+            Boundary::Head => (quiet_blocks * hop).min(frames),
+            Boundary::Tail => frames.saturating_sub((blocks.len() - quiet_blocks) * hop),
+        };
         let (clear_frames, used_lyrics) = foreground::mark(track, side, hop, &mut blocks, floor)?;
         let rhythm = if !track.beats.is_empty() {
             Rhythm::supplied(track, track.beats)
