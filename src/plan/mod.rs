@@ -78,16 +78,26 @@ impl<'a> Pair<'a> {
         if end.saturating_sub(start) < minimum || (both_vocal && gap < format.ms(120)) {
             return None;
         }
-        let (benefit, bass_swap) = score::overlap(self, strategy, &time)?;
         let last_a = time
             .a
             .output_at(time.a.consumed.saturating_sub(self.a.info.quiet_frames));
         let first_b = time.b.output_at(self.b.info.quiet_frames);
-        let fade = start.max(first_b)..end.min(last_a);
+        // A delayed fade must not silently discard an audible intro or outro.
+        let tolerance = format.ms(60);
+        if start > first_b + tolerance || last_a > end + tolerance {
+            return None;
+        }
+        let (benefit, bass_swap) = score::overlap(self, strategy, &time)?;
+        // If the quiet regions overlap, switch gain inside that shared silence.
+        let fade = start.max(first_b.min(last_a))..end.min(first_b.max(last_a));
         let fade = if fade.len() >= minimum {
             fade
         } else {
-            start..end
+            let center = (first_b + last_a) / 2;
+            let from = center
+                .saturating_sub(minimum / 2)
+                .clamp(start, end - minimum);
+            from..from + minimum
         };
         Some(Candidate {
             strategy,
@@ -115,12 +125,16 @@ impl<'a> Pair<'a> {
         }
         let max_clear =
             (self.a.info.clear_frames + self.b.info.clear_frames).saturating_sub(f.ms(120));
+        let open = (self.a.info.clear_frames + self.b.info.quiet_frames)
+            .min(self.b.info.clear_frames + self.a.info.quiet_frames);
         let lens = [
             f.ms(55),
-            f.ms(240),
-            f.ms(950),
-            f.ms(2500),
-            f.ms(4200),
+            quiet + f.ms(55),
+            quiet + f.ms(240),
+            quiet + f.ms(950),
+            quiet + f.ms(2500),
+            quiet + f.ms(4200),
+            open,
             max_clear,
             quiet.saturating_sub(f.ms(90)),
         ];

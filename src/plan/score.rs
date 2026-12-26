@@ -45,7 +45,9 @@ pub(super) fn overlap(
     if voices > 0.38 * count && len > pair.a.track.format.ms(280) {
         return None;
     }
-    let duration = len as f32 / pair.a.track.format.sample_rate() as f32;
+    let format = pair.a.track.format;
+    let quiet = pair.a.info.quiet_frames + pair.b.info.quiet_frames;
+    let duration = len.saturating_sub(quiet) as f32 / format.sample_rate() as f32;
     let open = (loud_overlap / count).min(1.0);
     let swap = bass > 0.16 * count && duration >= 0.8;
     let exposed = (duration / 1.4).min(1.0);
@@ -58,13 +60,7 @@ pub(super) fn overlap(
         }
         _ => 0.0,
     };
-    let quiet = (pair.a.info.quiet_frames + pair.b.info.quiet_frames) as f32;
-    let removed = (len as f32).min(quiet) / pair.a.track.format.sample_rate() as f32;
-    let coverage = if quiet > 0.0 {
-        (removed / 0.8).min(1.0) * 0.27
-    } else {
-        0.0
-    };
+    let coverage = 0.27 * len.min(quiet) as f32 / quiet.max(format.ms(800)) as f32;
     let benefit = 0.10 + 0.26 * (duration * 1.3).min(1.0) + 0.09 * (duration / 3.8).min(1.0)
         - 0.02 * duration
         + coverage
