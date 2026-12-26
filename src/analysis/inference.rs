@@ -1,5 +1,6 @@
-use crate::{Beat, Context, Error, NeuralBeats, TrackView, VocalSeparator};
-use std::{env, path::Path};
+use super::Boundary;
+use crate::{Beat, Context, Error, Format, NeuralBeats, TrackView, VocalSeparator};
+use std::{env, path::Path, sync::Arc};
 
 #[derive(Default)]
 pub(crate) enum Inference {
@@ -12,18 +13,21 @@ pub(crate) enum Inference {
 pub(crate) struct Models {
     beats: NeuralBeats,
     separator: VocalSeparator,
+    head: Option<Prediction>,
+    tail: Option<Prediction>,
 }
 
 pub(super) struct Prediction {
-    beats: Vec<Beat>,
-    pub(super) vocals: Option<Vec<f32>>,
+    key: (Format, u64, usize, u128),
+    beats: Option<Vec<Beat>>,
+    pub(super) vocals: Option<Arc<[f32]>>,
 }
 
 impl Prediction {
     pub fn attach<'a>(&'a self, track: TrackView<'a>) -> TrackView<'a> {
         TrackView {
             beats: if track.beats.is_empty() {
-                &self.beats
+                self.beats.as_deref().unwrap_or_default()
             } else {
                 track.beats
             },
@@ -41,14 +45,21 @@ impl Inference {
         )?;
         let separator =
             VocalSeparator::load(dir.join("vocals.onnx"), dir.join("accompaniment.onnx"))?;
-        Ok(Self::Loaded(Box::new(Models { beats, separator })))
+        Ok(Self::Loaded(Box::new(Models {
+            beats,
+            separator,
+            head: None,
+            tail: None,
+        })))
     }
 
     pub(super) fn predict(
         &mut self,
         track: TrackView<'_>,
+        mono: &[f32],
+        side: Boundary,
         context: Context,
-    ) -> Result<Option<Prediction>, Error> {
+    ) -> Result<Option<&Prediction>, Error> {
         if context.expired() || (!track.beats.is_empty() && track.vocals.is_some()) {
             return Ok(None);
         }
@@ -64,16 +75,27 @@ impl Inference {
         let Self::Loaded(models) = self else {
             return Ok(None);
         };
-        let beats = if track.beats.is_empty() && !context.expired() {
-            models.beats.detect(track)?
-        } else {
-            Vec::new()
+        // Decoders reuse buffers. Fingerprint all samples without retaining a PCM copy.
+        let hash = xxhash_rust::xxh3::xxh3_128(bytemuck::cast_slice(track.samples));
+        let key = (track.format, track.start, track.frames(), hash);
+        let slot = match side {
+            Boundary::Head => &mut models.head,
+            Boundary::Tail => &mut models.tail,
         };
-        let vocals = if track.vocals.is_none() && !context.expired() {
-            Some(models.separator.vocals(track)?)
-        } else {
-            None
-        };
-        Ok(Some(Prediction { beats, vocals }))
+        if slot.as_ref().is_none_or(|p| p.key != key) {
+            *slot = Some(Prediction {
+                key,
+                beats: None,
+                vocals: None,
+            });
+        }
+        let prediction = slot.as_mut().unwrap();
+        if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
+            prediction.beats = Some(models.beats.detect_mono(track, mono)?);
+        }
+        if track.vocals.is_none() && prediction.vocals.is_none() && !context.expired() {
+            prediction.vocals = models.separator.separate(track, context)?.map(Into::into);
+        }
+        Ok(Some(prediction))
     }
 }

@@ -6,9 +6,9 @@ description = "Content-aware, sample-accurate music transitions for PCM players"
 
 [features]
 default = ["stretch", "ai"]
-ai = ["neural-beats", "separation"]
+ai = ["neural-beats", "separation", "dep:bytemuck", "dep:xxhash-rust"]
 stretch = ["dep:audio-stretch"]
-neural-beats = ["dep:beat-this", "dep:anyhow"]
+neural-beats = ["dep:beat-this", "dep:anyhow", "dep:rten", "dep:rten-tensor"]
 separation = ["dep:rten", "dep:rten-tensor", "dep:anyhow", "dep:rubato"]
 lyrics = []
 lyrics-lrc = ["lyrics", "dep:lyric-captions"]
@@ -25,7 +25,9 @@ rten-tensor = { version = "0.24", optional = true }
 realfft = "3.5"
 ebur128 = "0.1.11"
 audio-stretch = { version = "0.1", optional = true }
-beat-this = { version = "1.1", default-features = false, optional = true }
+beat-this = { version = "~1.1.0", default-features = false, optional = true }
+bytemuck = { version = "1", optional = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
 lyric-captions = { version = "1", optional = true }
 roxmltree = { version = "0.21", default-features = false, features = ["std"], optional = true }
 subtp = { version = "0.2", optional = true }

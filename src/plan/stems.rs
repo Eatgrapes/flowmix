@@ -33,8 +33,8 @@ struct Grid<'a> {
 }
 
 pub(super) fn plan(pair: &Pair<'_>) -> Option<Candidate> {
-    pair.a.vocals.as_ref()?;
-    pair.b.vocals.as_ref()?;
+    pair.a.vocals()?;
+    pair.b.vocals()?;
     let left = pair.a.info.rhythm.as_ref()?;
     let right = pair.b.info.rhythm.as_ref()?;
     let meter = left.beats_per_bar()?;

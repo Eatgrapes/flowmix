@@ -69,6 +69,8 @@ pub mod lyrics;
 mod plan;
 mod playback;
 mod render;
+#[cfg(any(feature = "neural-beats", feature = "separation"))]
+mod runtime;
 #[cfg(feature = "separation")]
 mod separation;
 

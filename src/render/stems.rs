@@ -12,9 +12,9 @@ pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, blend: &Blend, output: &
     let time = &plan.time;
     let from = (a.track.frames() - time.extent_a()) * c;
     let left = &a.track.samples[from..];
-    let lead_a = &a.vocals.as_ref().unwrap()[from..];
+    let lead_a = &a.vocals().unwrap()[from..];
     let right = b.track.samples;
-    let lead_b = b.vocals.as_ref().unwrap();
+    let lead_b = b.vocals().unwrap();
     let pole = 1.0 - (-TAU * 145.0 / f.sample_rate() as f32).exp();
     let air = 1.0 - (-TAU * 8_000.0 / f.sample_rate() as f32).exp();
     let clean = matches!(

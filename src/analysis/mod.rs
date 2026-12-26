@@ -15,7 +15,6 @@ pub use rhythm::Rhythm;
 use crate::{Context, Error, TrackView};
 use ebur128::{EbuR128, Mode};
 use spectrum::Spectrum;
-use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -35,7 +34,7 @@ pub struct Summary {
     pub clear_frames: usize,
     pub used_lyrics: bool,
     pub used_vocal_stem: bool,
-    /// At least one local model was run for this boundary.
+    /// At least one local model supplied a prediction, fresh or cached.
     pub used_ai: bool,
 }
 
@@ -60,7 +59,8 @@ pub struct Analyzed<'a> {
     pub(crate) hop: usize,
     pub(crate) blocks: Vec<Block>,
     pub(crate) info: Summary,
-    pub(crate) vocals: Option<Cow<'a, [f32]>>,
+    #[cfg(feature = "ai")]
+    predicted_vocals: Option<std::sync::Arc<[f32]>>,
 }
 
 impl Analyzed<'_> {
@@ -69,6 +69,13 @@ impl Analyzed<'_> {
     }
     pub fn boundary(&self) -> Boundary {
         self.side
+    }
+
+    pub(crate) fn vocals(&self) -> Option<&[f32]> {
+        let vocals = self.track.vocals;
+        #[cfg(feature = "ai")]
+        let vocals = vocals.or(self.predicted_vocals.as_deref());
+        vocals
     }
 
     pub(crate) fn edge(&self, distance: usize) -> Block {
@@ -136,6 +143,8 @@ impl Analyzer {
                 ..Block::default()
             });
         }
+        #[cfg(feature = "ai")]
+        let mut prediction = None;
         if max_rms > 1e-6 {
             let spectrum = self
                 .spectrum
@@ -152,6 +161,10 @@ impl Analyzer {
                 spectrum.measure(mono, (i * hop + hop / 2).min(frames), block);
                 block.onset = block.onset.max(block.flux * 0.78);
             }
+            #[cfg(feature = "ai")]
+            if frames >= format.ms(1000) {
+                prediction = self.inference.predict(track, mono, side, context)?;
+            }
         }
         let floor = (max_rms * 0.005).clamp(0.00001, 0.0006);
         let quiet = |b: &&Block| b.rms <= floor;
@@ -163,18 +176,12 @@ impl Analyzer {
             Boundary::Head => (quiet_blocks * hop).min(frames),
             Boundary::Tail => frames.saturating_sub((blocks.len() - quiet_blocks) * hop),
         };
-        #[cfg(feature = "ai")]
-        let prediction = if max_rms > 1e-6 && frames >= format.ms(1000) {
-            self.inference.predict(track, context)?
-        } else {
-            None
-        };
         if context.expired() {
             return Ok(None);
         }
         #[cfg(feature = "ai")]
         let (input, used_ai) = (
-            prediction.as_ref().map_or(track, |p| p.attach(track)),
+            prediction.map_or(track, |p| p.attach(track)),
             prediction.is_some(),
         );
         #[cfg(not(feature = "ai"))]
@@ -196,16 +203,14 @@ impl Analyzer {
             used_vocal_stem: input.vocals.is_some(),
             used_ai,
         };
-        let vocals = track.vocals.map(Cow::Borrowed);
-        #[cfg(feature = "ai")]
-        let vocals = vocals.or_else(|| prediction.and_then(|p| p.vocals).map(Cow::Owned));
         Ok(Some(Analyzed {
             track,
             side,
             hop,
             blocks,
             info,
-            vocals,
+            #[cfg(feature = "ai")]
+            predicted_vocals: prediction.and_then(|p| p.vocals.clone()),
         }))
     }
 }

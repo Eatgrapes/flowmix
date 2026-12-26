@@ -1,21 +1,102 @@
+mod attention;
+
 use super::downmix;
 use crate::{Beat, Error, TrackView};
-use anyhow::Context;
-use beat_this::{BeatThis, RtenRuntime, Runtime};
-use std::{borrow::Cow, path::Path};
+use anyhow::{Context, ensure};
+use beat_this::{BeatThis, Model, Tensor};
+use rten::ValueView;
+use rten_tensor::Layout;
+use std::{borrow::Cow, collections::HashMap, path::Path};
+
+struct WindowModel {
+    graph: rten::Model,
+    attention: Option<attention::Attention>,
+    boundary: bool,
+}
+
+impl Model for WindowModel {
+    fn run(&mut self, inputs: &[(&str, &Tensor)]) -> anyhow::Result<HashMap<String, Tensor>> {
+        const CHUNK: usize = 1500;
+        const BORDER: usize = 6;
+        const BINS: usize = 128;
+        const TAIL: usize = 384;
+        // Beat This! keeps the first 1488 frames. For a 30 s boundary the
+        // right-aligned pass contributes at most 13 more. Keep its local
+        // context, leaving the left-padded main pass and long tracks intact.
+        let [(name, input)] = inputs else {
+            anyhow::bail!("expected one Beat This! input");
+        };
+        let suffix = self.boundary
+            && input.shape == [1, CHUNK, BINS]
+            && input.data[..BORDER * BINS].iter().any(|&x| x != 0.0)
+            && input.data[(CHUNK - BORDER) * BINS..]
+                .iter()
+                .all(|&x| x == 0.0);
+        let view = if suffix {
+            ValueView::from_shape([1, TAIL, BINS], &input.data[(CHUNK - TAIL) * BINS..])?
+        } else {
+            ValueView::from_shape(input.shape.as_slice(), &input.data)?
+        };
+        let id = self.graph.node_id(name)?;
+        let values = if let Some(plan) = &self.attention
+            && input.shape[1] > 512
+            && !suffix
+        {
+            plan.run(&self.graph, id, view)?
+        } else {
+            self.graph.run(
+                vec![(id, view.into())],
+                self.graph.output_ids(),
+                crate::runtime::options(),
+            )?
+        };
+        let mut outputs = HashMap::with_capacity(values.len());
+        for (&id, value) in self.graph.output_ids().iter().zip(values) {
+            let key = self
+                .graph
+                .node_info(id)
+                .and_then(|n| n.name())
+                .context("unnamed model output")?;
+            let value = value
+                .into_tensor::<f32>()
+                .context("expected float32 model output")?;
+            let mut shape = value.shape().to_vec();
+            let mut data = value.into_data();
+            if suffix {
+                ensure!(data.len() == TAIL, "unexpected beat output shape");
+                data.resize(CHUNK, -1000.0);
+                data.rotate_right(CHUNK - TAIL);
+                shape = vec![1, CHUNK];
+            }
+            outputs.insert(key.to_owned(), Tensor { shape, data });
+        }
+        Ok(outputs)
+    }
+}
 
 /// Explicit, worker-side Beat This! inference. No bundled models or downloads.
 /// Supply `mel_spectrogram.onnx` and `beat_this_small.onnx` from
 /// [beat-this-rs](https://github.com/danigb/beat-this-rs/tree/main/models).
 pub struct NeuralBeats {
-    model: BeatThis<<RtenRuntime as Runtime>::Model>,
+    model: BeatThis<WindowModel>,
     mono: Vec<f32>,
 }
 
 impl NeuralBeats {
     pub fn load(mel: impl AsRef<Path>, beats: impl AsRef<Path>) -> Result<Self, Error> {
-        let model = BeatThis::new(&RtenRuntime, mel.as_ref(), beats.as_ref())
-            .context("loading Beat This! mel and beat models")?;
+        let graph = rten::Model::load_file(beats).context("loading Beat This! beat model")?;
+        let model = BeatThis::from_models(
+            WindowModel {
+                graph: rten::Model::load_file(mel).context("loading Beat This! mel model")?,
+                attention: None,
+                boundary: false,
+            },
+            WindowModel {
+                attention: attention::Attention::find(&graph),
+                graph,
+                boundary: false,
+            },
+        );
         Ok(Self {
             model,
             mono: Vec::new(),
@@ -28,10 +109,27 @@ impl NeuralBeats {
         if track.frames() < track.format.ms(1000) {
             return Ok(Vec::new());
         }
-        let rate = track.format.sample_rate();
         let mono = downmix(track, &mut self.mono);
-        let result = self
-            .model
+        Self::infer(&mut self.model, track, mono)
+    }
+
+    #[cfg(feature = "ai")]
+    pub(super) fn detect_mono(
+        &mut self,
+        track: TrackView<'_>,
+        mono: &[f32],
+    ) -> Result<Vec<Beat>, Error> {
+        Self::infer(&mut self.model, track, mono)
+    }
+
+    fn infer(
+        model: &mut BeatThis<WindowModel>,
+        track: TrackView<'_>,
+        mono: &[f32],
+    ) -> Result<Vec<Beat>, Error> {
+        let rate = track.format.sample_rate();
+        model.beat_model_mut().boundary = mono.len() <= track.format.ms(30_000);
+        let result = model
             .analyze_audio(mono, rate)
             .context("extracting beats and downbeats")?;
         let mut grid = Vec::with_capacity(result.beats.len());
