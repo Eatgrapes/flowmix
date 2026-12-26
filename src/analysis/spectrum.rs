@@ -85,7 +85,7 @@ impl Spectrum {
         let mut mid = 0.0;
         let mut presence = 0.0;
         let mut tonal = 0.0;
-        let mut max_mid = 0.0f32;
+        let mut partials = [0.0; 3];
         for i in 1..self.bands.len() {
             let band = self.bands[i];
             let power = self.bins[i].norm_sqr();
@@ -98,7 +98,6 @@ impl Spectrum {
                 low += power;
             } else if band.hz < 3800.0 {
                 mid += power;
-                max_mid = max_mid.max(power);
                 if band.hz > 850.0 {
                     presence += power;
                 }
@@ -108,6 +107,14 @@ impl Spectrum {
                 && power > self.bins[i - 1].norm_sqr()
                 && power >= self.bins[i + 1].norm_sqr()
             {
+                if band.hz > 155.0 && power > partials[2] {
+                    let mut value = power;
+                    for peak in &mut partials {
+                        if value > *peak {
+                            std::mem::swap(peak, &mut value);
+                        }
+                    }
+                }
                 // Interpolate the peak rather than quantizing a low note to one FFT bin.
                 let left = self.bins[i - 1].norm();
                 let right = self.bins[i + 1].norm();
@@ -135,7 +142,7 @@ impl Spectrum {
         }
         // A conservative foreground proxy: sustained midrange + several
         // partials, without the full-band burst of a drum attack.
-        let density = ((1.0 - max_mid / (mid + 1e-12)) * 2.0).clamp(0.0, 1.0);
+        let density = (partials[2] / (mid + 1e-12) * 80.0).min(1.0);
         let formant = (presence * inv * 18.0).clamp(0.0, 1.0);
         let harmonic = (tonal / (magnitude + 1e-9) * 2.4).clamp(0.0, 1.0);
         block.voice = (mid * inv * 1.35).min(1.0)
