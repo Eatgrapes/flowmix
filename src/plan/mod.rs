@@ -11,6 +11,7 @@ pub(crate) struct Candidate {
     pub strategy: Strategy,
     pub time: Timeline,
     pub fade: Range<usize>,
+    pub drum_hit: Option<Range<usize>>,
     pub bass_swap: bool,
     pub benefit: f32,
 }
@@ -94,6 +95,7 @@ impl<'a> Pair<'a> {
             strategy,
             time,
             fade,
+            drum_hit: None,
             bass_swap,
             benefit,
         })
@@ -192,29 +194,22 @@ impl<'a> Pair<'a> {
             return None;
         }
         let gap = self.b.info.quiet_frames;
-        let mut bridge = Strategy::ReverbTail;
-        let mut length = f.ms(450);
-        let mut benefit = 0.32;
-        if let Some(r) = &self.a.info.rhythm
-            && r.confidence() >= 0.78
-            && gap > f.ms(350)
-            && self.a.track.drums.is_some()
-        {
-            let beat = (60.0 * f.sample_rate() as f32 / r.bpm()).round() as usize;
-            if gap >= beat * 3 / 4 && beat <= room && beat <= outgoing {
-                bridge = Strategy::PercussionFill;
-                length = beat;
-                benefit = 0.65;
-            }
-        }
-        if bridge == Strategy::ReverbTail {
+        let clear = self.b.info.clear_frames;
+        let drum_hit = beat::drum_hit(self.a, room).filter(|hit| {
+            let space = gap.min(clear).min(self.limit - hit.len());
+            space >= hit.len() * 3 / 4
+        });
+        let (bridge, tail, head, benefit) = if let Some(hit) = &drum_hit {
+            let n = hit.len();
+            (Strategy::PercussionFill, n, n.min(gap), 0.65)
+        } else {
             if end.rms > peak * 0.78 || end.rms < 0.0001 || end.bass > 0.82 {
                 return None;
             }
-            benefit += (gap as f32 / f.ms(700) as f32).min(1.0) * 0.25;
-        }
-        let tail = length.min(self.available_a);
-        let head = length.min(self.b.track.frames()).min(self.limit - tail);
+            let benefit = 0.32 + (gap as f32 / f.ms(700) as f32).min(1.0) * 0.25;
+            (Strategy::ReverbTail, f.ms(450), f.ms(450), benefit)
+        };
+        let head = head.min(clear).min(self.limit - tail);
         if head < f.ms(100) {
             return None;
         }
@@ -226,6 +221,7 @@ impl<'a> Pair<'a> {
             strategy: bridge,
             time,
             fade: tail..tail + head,
+            drum_hit,
             bass_swap: false,
             benefit,
         })

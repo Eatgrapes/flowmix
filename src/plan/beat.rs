@@ -1,8 +1,10 @@
 use super::{Candidate, Pair};
 use crate::{
     Analyzed, Beat, Strategy,
+    analysis::mean_square,
     playback::{Clock, Timeline, Warp},
 };
+use std::ops::Range;
 
 fn grid(analysis: &Analyzed<'_>) -> Option<Vec<Beat>> {
     let rhythm = analysis.info.rhythm.as_ref()?;
@@ -27,6 +29,39 @@ fn grid(analysis: &Analyzed<'_>) -> Option<Vec<Beat>> {
         });
     }
     Some(grid)
+}
+
+pub(super) fn drum_hit(a: &Analyzed<'_>, room: usize) -> Option<Range<usize>> {
+    let track = a.track;
+    let drums = track.drums?;
+    let f = track.format;
+    let c = f.channels();
+    let rhythm = a.info.rhythm.as_ref()?;
+    if rhythm.confidence() < 0.78 {
+        return None;
+    }
+    let beats = grid(a)?;
+    if track.end() - beats.last()?.frame > f.ms(32) as u64 {
+        return None;
+    }
+    let period = 60.0 * f.sample_rate() as f32 / rhythm.bpm();
+    beats.windows(2).rev().take(4).find_map(|beat| {
+        let start = (beat[0].frame - track.start) as usize;
+        let end = (beat[1].frame - track.start) as usize;
+        let length = end - start;
+        if length > room
+            || track.frames() - start > a.info.clear_frames
+            || (length as f32 - period).abs() > period * 0.05
+        {
+            return None;
+        }
+        let hit = &drums[start * c..end * c];
+        let attack = mean_square(&hit[..f.ms(60) * c]);
+        let decay = mean_square(&hit[f.ms(90) * c..]);
+        let mix = mean_square(&track.samples[start * c..end * c]);
+        // An empty stem or sustained leakage is not a usable drum attack.
+        (attack > (mix * 0.01).max(1e-6) && decay < attack * 0.35).then_some(start..end)
+    })
 }
 
 pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {

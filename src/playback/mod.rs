@@ -42,7 +42,7 @@ pub struct Decision {
     pub reason: Reason,
     /// Number of rendered challengers, excluding the original join.
     pub evaluated: usize,
-    /// Linear true peak of the rendered region, absent for untouched joins.
+    /// Linear true peak including the two splices, absent for untouched joins.
     pub true_peak: Option<f32>,
     pub bass_swap: bool,
 }

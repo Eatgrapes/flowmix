@@ -32,7 +32,12 @@ impl Renderer {
             }
             self.render(&pair, &plan);
             evaluated += 1;
-            let Some(true_peak) = check::control_peak(format, &mut self.scratch)? else {
+            let c = format.channels();
+            let cut = pair.a.track.frames() - plan.time.a.consumed;
+            let before = &pair.a.track.samples[..cut * c];
+            let after = &pair.b.track.samples[plan.time.b.consumed * c..];
+            let Some(true_peak) = check::control_peak(format, before, &mut self.scratch, after)?
+            else {
                 continue;
             };
             let score = check::evaluate(&pair, &plan, &self.scratch);
@@ -99,7 +104,10 @@ impl Renderer {
         if n < 2 {
             return Ok(Prepared::direct(f, start, Reason::UserSkip));
         }
-        let a = a.window(a.frames() - left..a.frames() - left + n);
+        let cut = a.frames() - left;
+        let before = &a.samples[..cut * f.channels()];
+        let after = &b.samples[n * f.channels()..];
+        let a = a.window(cut..cut + n);
         let b = b.window(0..n);
         a.check_signal()?;
         b.check_signal()?;
@@ -107,12 +115,13 @@ impl Renderer {
             strategy: Strategy::Skip,
             time: Timeline::overlap(n),
             fade: 0..n,
+            drum_hit: None,
             bass_swap: false,
             benefit: 0.0,
         };
         let mut audio = vec![0.0; a.samples.len()];
         gain::mix(a.samples, b.samples, &mut audio, f, &plan, 0.0);
-        let Some(peak) = check::control_peak(f, &mut audio)? else {
+        let Some(peak) = check::control_peak(f, before, &mut audio, after)? else {
             return Ok(Prepared::direct(f, start, Reason::UserSkip));
         };
         Ok(Prepared {

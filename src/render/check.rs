@@ -5,12 +5,22 @@ use crate::{
 };
 use ebur128::{EbuR128, Mode};
 
-pub(super) fn peak(format: Format, audio: &[f32]) -> Result<f32, Error> {
+fn peak(format: Format, before: &[f32], audio: &[f32], after: &[f32]) -> Result<f32, Error> {
     let channels = format.channels() as u32;
     let mut meter = EbuR128::new(channels, format.sample_rate(), Mode::TRUE_PEAK)?;
+    // Seed the FIR with A, then use B to drain the last interpolated samples.
+    let delay = match format.sample_rate() {
+        ..96_000 => 6,
+        96_000..192_000 => 12,
+        _ => 0,
+    } * format.channels();
+    meter.seed_frames_f32(&before[before.len().saturating_sub(2 * delay)..])?;
     meter.add_frames_f32(audio)?;
-    // Drain the FIR used by the inter-sample peak detector.
-    meter.add_frames_f32(&[0.0; 32])?;
+    let n = after.len().min(delay);
+    meter.add_frames_f32(&after[..n])?;
+    if n < delay {
+        meter.add_frames_f32(&[0.0; 24][..delay - n])?;
+    }
     let mut peak = 0.0f32;
     for ch in 0..channels {
         peak = peak.max(meter.true_peak(ch)? as f32);
@@ -18,11 +28,16 @@ pub(super) fn peak(format: Format, audio: &[f32]) -> Result<f32, Error> {
     Ok(peak)
 }
 
-pub(super) fn control_peak(format: Format, audio: &mut [f32]) -> Result<Option<f32>, Error> {
+pub(super) fn control_peak(
+    format: Format,
+    before: &[f32],
+    audio: &mut [f32],
+    after: &[f32],
+) -> Result<Option<f32>, Error> {
     if !audio.iter().all(|x| x.is_finite()) {
         return Ok(None);
     }
-    let initial = peak(format, audio)?;
+    let initial = peak(format, before, audio, after)?;
     if initial <= 0.999 {
         return Ok(Some(initial));
     }
@@ -40,7 +55,7 @@ pub(super) fn control_peak(format: Format, audio: &mut [f32]) -> Result<Option<f
             *x *= gain;
         }
     }
-    let final_peak = peak(format, audio)?;
+    let final_peak = peak(format, before, audio, after)?;
     Ok((final_peak <= 1.0).then_some(final_peak))
 }
 
