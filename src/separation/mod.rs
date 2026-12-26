@@ -70,30 +70,35 @@ impl VocalSeparator {
             }
             let count = (steps + 3 - first).min(STRIDE);
             let origin = first as isize - MARGIN as isize - 3;
+            let used = MARGIN..MARGIN + count;
             self.transform
                 .analyze(&input, channels, origin, &mut magnitudes);
-            let mut voice = self
+            let Some(mut voice) = self
                 .voice
-                .predict(&magnitudes)
-                .context("estimating vocal magnitudes")?;
+                .predict(&magnitudes, used.clone(), context)
+                .context("estimating vocal magnitudes")?
+            else {
+                return Ok(None);
+            };
             if context.expired() {
                 return Ok(None);
             }
-            let backing = self
+            let Some(backing) = self
                 .backing
-                .predict(&magnitudes)
-                .context("estimating accompaniment")?;
-            for (v, b) in voice.iter_mut().zip(backing) {
-                let vv = *v * *v;
-                *v = (vv + 5e-11) / (vv + b * b + 1e-10);
+                .predict(&magnitudes, used.clone(), context)
+                .context("estimating accompaniment")?
+            else {
+                return Ok(None);
+            };
+            for c in 0..2 {
+                let bins = (c * STEPS + used.start) * BINS..(c * STEPS + used.end) * BINS;
+                for (v, &b) in voice[bins.clone()].iter_mut().zip(&backing[bins]) {
+                    let vv = *v * *v;
+                    *v = (vv + 5e-11) / (vv + b * b + 1e-10);
+                }
             }
-            self.transform.synthesize(
-                &voice,
-                channels,
-                origin,
-                MARGIN..MARGIN + count,
-                &mut output,
-            );
+            self.transform
+                .synthesize(&voice, channels, origin, used, &mut output);
         }
         if source_rate != RATE {
             output = resample::convert(&output, channels, RATE, source_rate)?;

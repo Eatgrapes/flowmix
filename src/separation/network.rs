@@ -3,7 +3,7 @@ use crate::runtime::options;
 use anyhow::{Context, ensure};
 use rten::{Model, NodeId, ValueOrView, ValueView};
 use rten_tensor::prelude::*;
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 const SHAPE: [usize; 4] = [2, 1, STEPS, BINS];
 
@@ -24,7 +24,12 @@ impl Network {
         Ok(Self { model, decoder })
     }
 
-    pub fn predict(&self, data: &[f32]) -> anyhow::Result<Vec<f32>> {
+    pub fn predict(
+        &self,
+        data: &[f32],
+        steps: Range<usize>,
+        context: crate::Context,
+    ) -> anyhow::Result<Option<Vec<f32>>> {
         let input = ValueView::from_shape(SHAPE, data)?;
         let Some(ids) = self.decoder else {
             let output = self
@@ -37,7 +42,7 @@ impl Network {
                 "unexpected Spleeter shape {:?}",
                 output.shape()
             );
-            return Ok(output.into_data());
+            return Ok(Some(output.into_data()));
         };
         let values = self.model.run_n(
             vec![(self.model.input_ids()[0], input.into())],
@@ -51,8 +56,8 @@ impl Network {
                     .context("expected float32 decoder features")
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        // Decode four strips. Three extra rows at 1/8 resolution cover
-        // the receptive field of the final three upsamplers and dilated conv.
+        // Decode only rows used for synthesis. Three extra rows at 1/8 resolution
+        // cover the receptive field of the last three upsamplers and dilated conv.
         const ROWS: usize = STEPS / 8;
         const STRIP: usize = ROWS / 4;
         const HALO: usize = 3;
@@ -64,9 +69,14 @@ impl Network {
             "unexpected Spleeter decoder layout"
         );
         let mut mask = vec![0.0; data.len()];
-        for first in (0..ROWS).step_by(STRIP) {
+        let rows = steps.start / 8..steps.end.div_ceil(8);
+        for first in (rows.start..rows.end).step_by(STRIP) {
+            if context.expired() {
+                return Ok(None);
+            }
+            let end = (first + STRIP).min(rows.end);
             let from = first.saturating_sub(HALO);
-            let to = (first + STRIP + HALO).min(ROWS);
+            let to = (end + HALO).min(ROWS);
             let inputs = ids
                 .into_iter()
                 .zip(&features)
@@ -93,11 +103,11 @@ impl Network {
             for channel in 0..2 {
                 let src = (channel * height + (first - from) * 8) * BINS;
                 let dst = (channel * STEPS + first * 8) * BINS;
-                let length = STRIP * 8 * BINS;
+                let length = (end - first) * 8 * BINS;
                 mask[dst..dst + length].copy_from_slice(&strip[src..src + length]);
             }
         }
-        Ok(mask)
+        Ok(Some(mask))
     }
 }
 
