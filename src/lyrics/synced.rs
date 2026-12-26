@@ -83,15 +83,20 @@ fn syllables(
     } else {
         0
     };
-    let mut rest = body;
-    while let Some((_, after)) = rest.split_once(open) {
-        let (tag, next) = after.split_once(close).ok_or(Error::InvalidLyrics)?;
-        rest = next;
+    for after in body.split(open).skip(1) {
+        // Parenthesized backing vocals can surround several timed syllables.
+        if !after.starts_with(|c: char| c.is_ascii_digit()) || !after.contains(',') {
+            continue;
+        }
+        let (tag, _) = after.split_once(close).ok_or(Error::InvalidLyrics)?;
+        if !tag.contains(',') {
+            continue;
+        }
         let mut parts = tag.split(',');
         let mut value = || {
             parts
                 .next()
-                .and_then(|s| s.parse::<u64>().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
                 .ok_or(Error::InvalidLyrics)
         };
         let start = base.checked_add(value()?).ok_or(Error::InvalidLyrics)?;

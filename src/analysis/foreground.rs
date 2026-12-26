@@ -79,6 +79,7 @@ fn protect_cues(
         return Ok(false);
     }
     let shift = estimate_offset(&intervals, hop, blocks, floor);
+    let audible = |b: &Block| b.rms > floor && (track.vocals.is_none() || b.voice > 0.10);
     let mut coverage = vec![0.0f32; blocks.len()];
     for (from, to, known_end, unit, role) in intervals {
         let from = from.saturating_add_signed(shift).min(track.frames());
@@ -89,10 +90,12 @@ fn protect_cues(
         let first = from / hop;
         let last = to.div_ceil(hop);
         let near = &blocks[first..(first + 25).min(last)];
-        if !near.iter().any(|b| b.rms > floor) && !known_end {
-            continue;
-        }
-        if !blocks[first..last].iter().any(|b| b.rms > floor) {
+        let evidence = if known_end {
+            &blocks[first..last]
+        } else {
+            near
+        };
+        if !evidence.iter().any(audible) {
             continue;
         }
         let mut stop = to;
@@ -101,7 +104,7 @@ fn protect_cues(
             // a sustained break, without borrowing the next line's timestamp.
             let mut last_voice = first;
             for (i, b) in blocks.iter().enumerate().take(last).skip(first) {
-                if b.voice > 0.30 || (i < first + 30 && b.rms > floor) {
+                if b.voice > 0.30 || (i < first + 30 && audible(b)) {
                     last_voice = i;
                 } else if i > last_voice + 18 {
                     break;

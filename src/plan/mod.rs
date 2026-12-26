@@ -72,20 +72,19 @@ impl<'a> Pair<'a> {
         let end = time.b.output_at(clear_b);
         let minimum = format.ms(10);
         let both_vocal = clear_a < self.a.track.frames() && clear_b < self.b.track.frames();
-        let distance = if both_vocal { format.ms(120) } else { minimum };
-        if end.saturating_sub(start) < minimum
-            || (both_vocal && clear_a + clear_b < frames + distance)
-        {
+        // Outside the rendered region both source clocks advance at unit speed.
+        let gap = end.saturating_sub(start)
+            + clear_a.saturating_sub(time.a.consumed)
+            + clear_b.saturating_sub(time.b.consumed);
+        if end.saturating_sub(start) < minimum || (both_vocal && gap < format.ms(120)) {
             return None;
         }
         let (benefit, bass_swap) = score::overlap(self, strategy, &time)?;
-        let muted_a = self.a.info.quiet_frames.min(frames);
-        let muted_b = self.b.info.quiet_frames.min(frames);
-        let fade = if muted_a + muted_b + minimum < frames {
-            start.max(muted_b)..end.min(frames - muted_a)
-        } else {
-            start..end
-        };
+        let last_a = time
+            .a
+            .output_at(time.a.consumed.saturating_sub(self.a.info.quiet_frames));
+        let first_b = time.b.output_at(self.b.info.quiet_frames);
+        let fade = start.max(first_b)..end.min(last_a);
         let fade = if fade.len() >= minimum {
             fade
         } else {
