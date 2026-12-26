@@ -74,8 +74,9 @@ impl<'a> Pair<'a> {
         let frames = time.frames();
         if frames < format.ms(10)
             || frames > self.limit
-            || time.a.consumed > self.available_a
-            || time.b.consumed > self.b.track.frames()
+            || time.extent_a() > self.available_a
+            || time.resume_b() > self.b.track.frames()
+            || (self.window > 0 && time.extent_a().max(time.resume_b()) > self.window)
         {
             return None;
         }

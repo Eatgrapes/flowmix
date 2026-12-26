@@ -169,7 +169,11 @@ impl Grid<'_> {
         for bars in [4, 2] {
             let lead = bars * self.bar;
             let len = lead + rest;
-            if len > room || pickup >= lead || pickup + lead > b.track.frames() {
+            if len > room
+                || pickup >= lead
+                || pickup + lead > b.track.frames()
+                || (pair.window > 0 && pickup + lead > pair.window)
+            {
                 continue;
             }
             let from = a.track.frames() - len;
