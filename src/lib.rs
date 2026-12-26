@@ -32,6 +32,10 @@ pub mod lyrics;
 mod plan;
 mod playback;
 mod render;
+#[cfg(feature = "separation")]
+mod separation;
+#[cfg(feature = "separation")]
+pub use separation::VocalSeparator;
 
 #[cfg(feature = "neural-beats")]
 pub use analysis::NeuralBeats;
