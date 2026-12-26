@@ -135,7 +135,7 @@ impl Inference {
             descriptors: None,
         });
         if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
-            let beats = models.beats.detect_mono(track, mono, context);
+            let beats = models.beats.infer(track, Some(mono), context);
             if context.expired() {
                 return Ok(None);
             }

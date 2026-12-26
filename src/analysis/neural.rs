@@ -1,6 +1,6 @@
 mod attention;
 
-use super::downmix;
+use super::stereo_mix;
 use crate::{Beat, Error, TrackView};
 use anyhow::{Context, ensure};
 use beat_this::{BeatThis, Model, Tensor};
@@ -119,36 +119,36 @@ impl NeuralBeats {
         if track.frames() < track.format.ms(1000) {
             return Ok(Vec::new());
         }
-        let mono = downmix(track, &mut self.mono);
-        Self::infer(&mut self.model, track, mono, crate::Context::default())
+        let mono = (track.format.channels() == 1).then_some(track.samples);
+        self.infer(track, mono, crate::Context::default())
     }
 
-    #[cfg(feature = "ai")]
-    pub(super) fn detect_mono(
+    pub(super) fn infer(
         &mut self,
         track: TrackView<'_>,
-        mono: &[f32],
-        context: crate::Context,
-    ) -> Result<Vec<Beat>, Error> {
-        Self::infer(&mut self.model, track, mono, context)
-    }
-
-    fn infer(
-        model: &mut BeatThis<WindowModel>,
-        track: TrackView<'_>,
-        mono: &[f32],
+        mono: Option<&[f32]>,
         context: crate::Context,
     ) -> Result<Vec<Beat>, Error> {
         let rate = track.format.sample_rate();
         // Only a 30 s edge needs a second pass for at most 13 ticks. Leave
         // two input samples for the resampler at the single-pass threshold.
         let single = track.format.ms((CHUNK - 2 * BORDER) * 20);
-        let predictor = model.beat_model_mut();
-        predictor.short_suffix = mono.len() > single + 2 && mono.len() <= track.format.ms(30_000);
+        let predictor = self.model.beat_model_mut();
+        predictor.short_suffix =
+            track.frames() > single + 2 && track.frames() <= track.format.ms(30_000);
         predictor.context = context;
-        let result = model
-            .analyze_audio(mono, rate)
-            .context("extracting beats and downbeats")?;
+        let mut stream = self.model.stream(rate)?;
+        if let Some(mono) = mono {
+            stream.push(mono)?;
+        } else {
+            let mut samples = stereo_mix(track.samples);
+            while samples.len() > 0 {
+                self.mono.clear();
+                self.mono.extend(samples.by_ref().take(8192));
+                stream.push(&self.mono)?;
+            }
+        }
+        let result = stream.finish().context("extracting beats and downbeats")?;
         let mut grid = Vec::with_capacity(result.beats.len());
         for time in result.beats {
             let frame = (f64::from(time) * f64::from(rate)).round() as u64;

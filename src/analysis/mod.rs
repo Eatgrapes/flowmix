@@ -247,15 +247,21 @@ fn downmix<'a>(track: TrackView<'a>, buffer: &'a mut Vec<f32>) -> &'a [f32] {
         return track.samples;
     }
     buffer.clear();
-    let pairs = track.samples.as_chunks::<2>().0;
-    buffer.extend(pairs.iter().map(|p| (p[0] + p[1]) * 0.5));
-    // A wide, opposite-polarity mix must not be mistaken for silence.
-    if mean_square(buffer) < 0.05 * mean_square(track.samples) {
-        for (out, pair) in buffer.iter_mut().zip(pairs) {
-            *out = (pair[0] - pair[1]) * 0.5;
-        }
-    }
+    buffer.extend(stereo_mix(track.samples));
     buffer
+}
+
+fn stereo_mix(pcm: &[f32]) -> impl ExactSizeIterator<Item = f32> + '_ {
+    let pairs = pcm.as_chunks::<2>().0;
+    // Select one polarity for the whole track, including when it is streamed
+    // in blocks. Treat a mid channel below 5% of stereo power as cancellation.
+    let (mut mid, mut total) = (0.0, 0.0);
+    for &[l, r] in pairs {
+        mid += f64::from((l + r).powi(2));
+        total += f64::from(l * l + r * r);
+    }
+    let sign = if mid < 0.1 * total { -1.0 } else { 1.0 };
+    pairs.iter().map(move |[l, r]| (l + sign * r) * 0.5)
 }
 
 fn loudness(track: TrackView<'_>, side: Boundary) -> Result<(f32, f32), Error> {
