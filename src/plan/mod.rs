@@ -205,6 +205,12 @@ impl<'a> Pair<'a> {
             return None;
         }
         let duration = a.unwrap_or(0) + b.unwrap_or(0) + f.ms(75);
+        // A pickup in B alone is not a phrase transition if A would still
+        // leave a longer, avoidable stretch of silence before that pickup.
+        let quiet = self.a.info.quiet_frames + self.b.info.quiet_frames;
+        if duration + f.ms(90) < quiet.min(room) {
+            return None;
+        }
         let mut c = self.overlap(Strategy::Phrase, Timeline::overlap(duration.min(room)))?;
         c.benefit += 0.13;
         Some(c)

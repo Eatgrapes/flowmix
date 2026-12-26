@@ -69,8 +69,15 @@ fn level(blocks: &[Block], get: fn(&Block) -> f32) -> f32 {
 }
 
 fn instrumental(blocks: &[Block]) -> bool {
-    !blocks.iter().any(|x| x.lyric)
-        && level(blocks, |x| x.vocal_rms) < 0.53 * level(blocks, |x| x.rms)
+    let reference = level(blocks, |x| x.rms);
+    if blocks.iter().any(|x| x.lyric) || level(blocks, |x| x.vocal_rms) >= 0.53 * reference {
+        return false;
+    }
+    // A short lead line can disappear in a multi-bar average. Check local
+    // energy too, without treating a single drum transient as a singer.
+    !blocks.windows(50).step_by(10).any(|span| {
+        level(span, |x| x.vocal_rms) > 0.80 * level(span, |x| x.rms).max(0.4 * reference)
+    })
 }
 
 fn layer_gain(outgoing: &[Block], incoming: &[Block], full: bool) -> Option<f32> {
