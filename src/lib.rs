@@ -30,6 +30,13 @@
 //! playback cursor in [`Context::committed_until`] to [`Engine::prepare_analyzed`].
 //! Keep the prepared audio alive until the callback has finished reading it.
 //!
+//! With stable, compatible beats and separated vocals, the planner can introduce
+//! an instrumental layer before the next lead enters. By default both tracks
+//! keep their full timeline. Opt into early exits and intro skips with
+//! `Mode::AutoMix { window: std::time::Duration::from_secs(30) }`.
+//! The search window bounds each source independently. [`Context::max_duration`]
+//! bounds the rendered mix. Consecutive album cuts stay untouched in either mode.
+//!
 //! # Cargo features
 //!
 //! - `ai` (default) enables Beat This! and Spleeter. On first use, the default
@@ -50,7 +57,8 @@
 //! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3 b.flac
 //! mix.wav --compare` writes AI, DSP and untouched-timeline previews. Put
 //! `mel_spectrogram.onnx`, `beat_this_small.onnx`, `vocals.onnx` and
-//! `accompaniment.onnx` in `models/` or set `FLOWMIX_MODEL_DIR`.
+//! `accompaniment.onnx` in `models/` or set `FLOWMIX_MODEL_DIR`. Add
+//! `--automix 30` to search the last and first 30 seconds for a phrase cut.
 
 mod analysis;
 mod audio;

@@ -7,7 +7,6 @@ use std::{
 };
 
 pub const RATE: u32 = 44_100;
-const SECONDS: usize = 16;
 const FRAME_BYTES: usize = 2 * size_of::<f32>();
 
 fn ffmpeg() -> Command {
@@ -16,14 +15,14 @@ fn ffmpeg() -> Command {
     cmd
 }
 
-pub fn decode(path: &Path, side: Boundary) -> Result<Vec<f32>> {
+pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
     ensure!(path.is_file(), "Input file not found: {}", path.display());
     let mut cmd = ffmpeg();
     cmd.arg("-i")
         .arg(std::path::absolute(path)?)
         .args(["-map", "0:a:0"]);
     if side == Boundary::Head {
-        cmd.args(["-t", &SECONDS.to_string()]);
+        cmd.args(["-t", &seconds.to_string()]);
     }
     // Apply identical headroom to every version, including the direct join.
     cmd.args([
@@ -43,7 +42,7 @@ pub fn decode(path: &Path, side: Boundary) -> Result<Vec<f32>> {
         .context("starting FFmpeg decoder")?;
     let mut pipe = child.stdout.take().unwrap();
     // Decode through EOF so VBR seeking and duration estimates cannot move the tail.
-    let mut bytes = vec![0; SECONDS * RATE as usize * FRAME_BYTES];
+    let mut bytes = vec![0; seconds * RATE as usize * FRAME_BYTES];
     let mut cursor = 0;
     let mut full = false;
     loop {
