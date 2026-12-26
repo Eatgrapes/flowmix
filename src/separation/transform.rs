@@ -33,14 +33,28 @@ impl Transform {
             samples: vec![0.0; FFT],
             spectrum: vec![Complex32::default(); FFT / 2 + 1],
             scratch,
-            phases: vec![Complex32::default(); 2 * STEPS * BINS],
+            phases: Vec::new(),
         }
     }
 
-    pub fn analyze(&mut self, pcm: &[f32], channels: usize, origin: isize, magnitudes: &mut [f32]) {
+    pub fn analyze(
+        &mut self,
+        pcm: &[f32],
+        channels: usize,
+        origin: isize,
+        reuse: usize,
+        magnitudes: &mut [f32],
+    ) {
         let frames = pcm.len() / channels;
+        self.phases
+            .resize(channels * STEPS * BINS, Complex32::default());
         for c in 0..channels {
-            for t in 0..STEPS {
+            let start = c * STEPS * BINS;
+            let end = start + STEPS * BINS;
+            let overlap = end - reuse * BINS..end;
+            magnitudes.copy_within(overlap.clone(), start);
+            self.phases.copy_within(overlap, start);
+            for t in reuse..STEPS {
                 let pos = (origin + t as isize) * HOP as isize;
                 let offset = (c * STEPS + t) * BINS;
                 let mags = &mut magnitudes[offset..offset + BINS];

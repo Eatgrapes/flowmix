@@ -5,7 +5,7 @@ mod transform;
 use crate::{Error, TrackView};
 use anyhow::Context;
 use network::Network;
-use std::{borrow::Cow, path::Path};
+use std::path::Path;
 use transform::{BINS, HOP, STEPS, Transform};
 
 const RATE: u32 = 44_100;
@@ -48,20 +48,13 @@ impl VocalSeparator {
         }
         let source_rate = track.format.sample_rate();
         let channels = track.format.channels();
-        let input = if source_rate == RATE {
-            Cow::Borrowed(track.samples)
+        let mut output = if source_rate == RATE {
+            track.samples.to_vec()
         } else {
-            Cow::Owned(resample::convert(
-                track.samples,
-                channels,
-                source_rate,
-                RATE,
-            )?)
+            resample::convert(track.samples, channels, source_rate, RATE)?
         };
-        let mut output = vec![0.0; input.len()];
-        let steps = (input.len() / channels).div_ceil(HOP);
+        let steps = (output.len() / channels).div_ceil(HOP);
         let mut magnitudes = vec![0.0; 2 * STEPS * BINS];
-        // Adjacent tiles share context. Only the center frames are synthesized.
         const MARGIN: usize = 24;
         const STRIDE: usize = STEPS - 2 * MARGIN;
         for first in (0..steps + 3).step_by(STRIDE) {
@@ -71,8 +64,11 @@ impl VocalSeparator {
             let count = (steps + 3 - first).min(STRIDE);
             let origin = first as isize - MARGIN as isize - 3;
             let used = MARGIN..MARGIN + count;
+            // The next tile reuses the overlapping spectra. It needs no more
+            // source samples from the region we're about to overwrite.
+            let reuse = if first == 0 { 0 } else { 2 * MARGIN };
             self.transform
-                .analyze(&input, channels, origin, &mut magnitudes);
+                .analyze(&output, channels, origin, reuse, &mut magnitudes);
             let Some(mut voice) = self
                 .voice
                 .predict(&magnitudes, used.clone(), context)
@@ -97,6 +93,11 @@ impl VocalSeparator {
                     *v = (vv + 5e-11) / (vv + b * b + 1e-10);
                 }
             }
+            // Earlier windows have already contributed to the three hops
+            // before `first`. Clear only the still-unwritten source region.
+            let begin = (first * HOP * channels).min(output.len());
+            let end = ((first + count) * HOP * channels).min(output.len());
+            output[begin..end].fill(0.0);
             self.transform
                 .synthesize(&voice, channels, origin, used, &mut output);
         }
