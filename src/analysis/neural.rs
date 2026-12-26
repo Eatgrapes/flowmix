@@ -5,7 +5,8 @@ use beat_this::{BeatThis, RtenRuntime, Runtime};
 use std::path::Path;
 
 /// Explicit, worker-side Beat This! inference. No bundled models or downloads.
-/// Supply `mel_spectrogram.onnx` and a compatible Beat This! ONNX model.
+/// Supply `mel_spectrogram.onnx` and `beat_this_small.onnx` from
+/// [beat-this-rs](https://github.com/danigb/beat-this-rs/tree/main/models).
 pub struct NeuralBeats {
     model: BeatThis<<RtenRuntime as Runtime>::Model>,
     mono: Vec<f32>,

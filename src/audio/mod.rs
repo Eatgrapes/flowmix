@@ -63,7 +63,7 @@ pub struct Context {
     pub mode: Mode,
     /// First frame of A still available to edit, in absolute source frames.
     pub committed_until: u64,
-    /// Maximum rendered transition length. Zero disables overlap.
+    /// Maximum rendered length, capped at 30 seconds. Zero disables processing.
     pub max_duration: Duration,
     /// Cooperative deadline checked between preparation stages.
     pub deadline: Option<Instant>,

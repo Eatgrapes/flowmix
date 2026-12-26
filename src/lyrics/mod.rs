@@ -1,5 +1,11 @@
 //! Optional timing-only input. No text, file access or network client is retained.
 //! A cue's clock starts at the first playable sample after codec trim.
+//!
+//! Pass the returned slice to [`crate::TrackView::with_lyrics`]. Applications
+//! that already parse lyrics only need the `lyrics` feature and `Cue` values.
+//! For file input, decode the text first, then use `parse_lrc` (`lyrics-lrc`),
+//! `parse_synced` (`lyrics-synced`), `parse_ttml` (`lyrics-ttml`), or
+//! `parse_srt` / `parse_webvtt` (`lyrics-subtitles`).
 use crate::Error;
 use std::time::Duration;
 

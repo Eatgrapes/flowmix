@@ -20,6 +20,8 @@ pub struct VocalSeparator {
 }
 
 impl VocalSeparator {
+    /// Pass `vocals.onnx` and `accompaniment.onnx` in that order, from
+    /// `sherpa-onnx-spleeter-2stems` in the [sherpa-onnx model release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/source-separation-models).
     pub fn load(voice: impl AsRef<Path>, backing: impl AsRef<Path>) -> Result<Self, Error> {
         let load =
             |p: &Path| Model::load_file(p).with_context(|| format!("loading {}", p.display()));
