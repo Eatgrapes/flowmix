@@ -1,17 +1,56 @@
 use crate::{Context, TrackView, playback::Clock};
-use audio_stretch::{AudioInput, Stretch};
+use audio_stretch::{AudioInput, AudioOutput, Stretch};
 
-struct Interleaved<'a> {
-    data: &'a [f32],
+// Address preroll, zero padding and reverse playback without copying the source.
+struct Interleaved<T> {
+    data: T,
     channels: usize,
+    padding: usize,
+    offset: usize,
+    reverse: bool,
 }
 
-impl AudioInput<f32> for Interleaved<'_> {
+impl<T: AsRef<[f32]>> Interleaved<T> {
+    fn index(&self, channel: usize, frame: usize) -> Option<usize> {
+        let from = (self.offset + frame).checked_sub(self.padding)? * self.channels;
+        let len = self.data.as_ref().len();
+        if from >= len {
+            return None;
+        }
+        let base = if self.reverse {
+            len - self.channels - from
+        } else {
+            from
+        };
+        Some(base + channel)
+    }
+
+    fn read(&self, channel: usize, frame: usize) -> f32 {
+        self.index(channel, frame)
+            .map_or(0.0, |i| self.data.as_ref()[i])
+    }
+}
+
+impl AudioInput<f32> for Interleaved<&[f32]> {
     fn channels(&self) -> usize {
         self.channels
     }
     fn sample(&self, channel: usize, index: usize) -> f32 {
-        self.data[index * self.channels + channel]
+        self.read(channel, index)
+    }
+}
+
+impl AudioOutput<f32> for Interleaved<&mut [f32]> {
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn sample(&self, channel: usize, index: usize) -> f32 {
+        self.read(channel, index)
+    }
+    fn set_sample(&mut self, channel: usize, index: usize, value: f32) {
+        if let Some(i) = self.index(channel, index) {
+            self.data[i] = value;
+        }
     }
 }
 
@@ -42,22 +81,28 @@ pub(super) fn warp(
             clock.at(t)
         }
     };
-    let mut source = vec![0.0; (preroll + clock.consumed + latency + lookahead) * channels];
-    let offset = track.frames() - clock.consumed;
-    let available = preroll.min(offset);
-    let begin = (preroll - available) * channels;
+    let available = preroll.min(track.frames() - clock.consumed);
     let length = (available + clock.consumed) * channels;
-    if reverse {
-        let out = source[begin..begin + length].chunks_exact_mut(channels);
-        for (dst, src) in out.zip(track.samples[..length].rchunks_exact(channels)) {
-            dst.copy_from_slice(src);
-        }
-    } else {
-        source[begin..begin + length]
-            .copy_from_slice(&track.samples[track.samples.len() - length..]);
-    }
+    let mut source = Interleaved {
+        data: if reverse {
+            &track.samples[..length]
+        } else {
+            &track.samples[track.samples.len() - length..]
+        },
+        channels,
+        padding: preroll - available,
+        offset: 0,
+        reverse,
+    };
     let output_frames = preroll + clock.length;
-    result.resize(output_frames * channels, 0.0);
+    result.resize(clock.length * channels, 0.0);
+    let mut output = Interleaved {
+        data: result.as_mut_slice(),
+        channels,
+        padding: preroll,
+        offset: 0,
+        reverse,
+    };
     let input_end = |out: usize| {
         let future = out + lookahead;
         latency
@@ -68,13 +113,7 @@ pub(super) fn warp(
             }
     };
     let mut read = input_end(0);
-    stretch.output_seek(
-        &Interleaved {
-            data: &source,
-            channels,
-        },
-        read,
-    );
+    stretch.output_seek(&source, read);
     let step = stretch.interval_samples();
     for i in (0..output_frames).step_by(step) {
         if context.expired() {
@@ -82,30 +121,20 @@ pub(super) fn warp(
         }
         let end = (i + step).min(output_frames);
         let next = input_end(end);
-        stretch.process_interleaved(
-            &source[read * channels..next * channels],
-            next - read,
-            &mut result[i * channels..end * channels],
-            end - i,
-        );
+        source.offset = read;
+        output.offset = i;
+        stretch.process(&source, next - read, &mut output, end - i);
         read = next;
     }
+    source.offset = preroll;
+    output.offset = preroll;
     let blend = track.format.ms(40).min(clock.length);
     for i in 0..blend {
         let x = i as f32 / blend as f32;
         let wet = x * x * (3.0 - 2.0 * x);
         for ch in 0..channels {
-            let index = (preroll + i) * channels + ch;
-            result[index] = source[index] + wet * (result[index] - source[index]);
-        }
-    }
-    result.copy_within(preroll * channels.., 0);
-    result.truncate(clock.length * channels);
-    if reverse {
-        for i in 0..clock.length / 2 {
-            for ch in 0..channels {
-                result.swap(i * channels + ch, (clock.length - 1 - i) * channels + ch);
-            }
+            let dry = source.read(ch, i);
+            output.set_sample(ch, i, dry + wet * (output.read(ch, i) - dry));
         }
     }
     true
