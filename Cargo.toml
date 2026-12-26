@@ -1,0 +1,30 @@
+[package]
+name = "flowmix"
+version = "0.1.0"
+edition = "2024"
+description = "Content-aware, sample-accurate music transitions for PCM players"
+
+[features]
+default = ["stretch"]
+stretch = ["dep:audio-stretch"]
+neural-beats = ["dep:beat-this", "dep:anyhow"]
+separation = ["dep:rten", "dep:rten-tensor", "dep:anyhow", "dep:rubato"]
+lyrics = []
+lyrics-lrc = ["lyrics", "dep:lyric-captions"]
+lyrics-synced = ["lyrics"]
+lyrics-ttml = ["lyrics", "dep:roxmltree"]
+lyrics-subtitles = ["lyrics", "dep:subtp"]
+
+[dependencies]
+thiserror = "2"
+anyhow = { version = "1", optional = true }
+rubato = { version = "3", optional = true }
+rten = { version = "0.24", default-features = false, features = ["onnx_format"], optional = true }
+rten-tensor = { version = "0.24", optional = true }
+realfft = "3.5"
+ebur128 = "0.1.11"
+audio-stretch = { version = "0.1", optional = true }
+beat-this = { version = "1.1", default-features = false, optional = true }
+lyric-captions = { version = "1", optional = true }
+roxmltree = { version = "0.21", default-features = false, features = ["std"], optional = true }
+subtp = { version = "0.2", optional = true }

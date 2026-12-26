@@ -1,0 +1,223 @@
+mod foreground;
+#[cfg(feature = "neural-beats")]
+mod neural;
+mod rhythm;
+mod spectrum;
+
+#[cfg(feature = "neural-beats")]
+pub use neural::NeuralBeats;
+pub use rhythm::Rhythm;
+
+use crate::{Context, Error, TrackView};
+use ebur128::{EbuR128, Mode};
+use spectrum::Spectrum;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    Head,
+    Tail,
+}
+
+/// Lightweight descriptors for one boundary; loudness is in LUFS.
+#[derive(Debug)]
+pub struct Summary {
+    pub rhythm: Option<Rhythm>,
+    pub momentary: f32,
+    pub short_term: f32,
+    /// Number of low-energy frames at the edge, quantized to one analysis hop.
+    pub quiet_frames: usize,
+    /// Distance from this edge to the nearest protected foreground event.
+    pub clear_frames: usize,
+    pub used_lyrics: bool,
+    pub used_vocal_stem: bool,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Block {
+    pub rms: f32,
+    pub onset: f32,
+    pub bass: f32,
+    pub flux: f32,
+    pub chroma: [f32; 12],
+    pub tonality: f32,
+    pub voice: f32,
+}
+
+/// A reusable boundary analysis tied to the exact borrowed PCM it describes.
+pub struct Analyzed<'a> {
+    pub(crate) track: TrackView<'a>,
+    pub(crate) side: Boundary,
+    pub(crate) hop: usize,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) info: Summary,
+}
+
+impl Analyzed<'_> {
+    pub fn summary(&self) -> &Summary {
+        &self.info
+    }
+    pub fn boundary(&self) -> Boundary {
+        self.side
+    }
+
+    pub(crate) fn edge(&self, distance: usize) -> Block {
+        let frame = match self.side {
+            Boundary::Head => distance,
+            Boundary::Tail => self.track.frames().saturating_sub(1 + distance),
+        };
+        self.blocks[(frame / self.hop).min(self.blocks.len() - 1)]
+    }
+
+    pub(crate) fn span(&self, frames: usize) -> &[Block] {
+        let count = frames.div_ceil(self.hop).min(self.blocks.len());
+        match self.side {
+            Boundary::Head => &self.blocks[..count],
+            Boundary::Tail => &self.blocks[self.blocks.len() - count..],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Analyzer {
+    spectrum: Option<Spectrum>,
+    mono: Vec<f32>,
+}
+
+impl Analyzer {
+    pub fn run<'a>(
+        &mut self,
+        track: TrackView<'a>,
+        side: Boundary,
+        context: Context,
+    ) -> Result<Option<Analyzed<'a>>, Error> {
+        let format = track.format;
+        let frames = track.frames().min(format.ms(30_000));
+        let start = match side {
+            Boundary::Tail => track.frames() - frames,
+            Boundary::Head if track.start == 0 => 0,
+            Boundary::Head => return Err(Error::FrameRange),
+        };
+        let track = track.window(start..start + frames);
+        track.check_signal()?;
+        if context.expired() {
+            return Ok(None);
+        }
+        let hop = format.ms(10);
+        let channels = format.channels();
+        let mut blocks = Vec::with_capacity(frames.div_ceil(hop));
+        let mut max_rms = 0.0f32;
+        let mut previous = 0.0;
+        for (i, pcm) in track.samples.chunks(hop * channels).enumerate() {
+            let rms = mean_square(pcm).sqrt();
+            let drum = track.drums.map_or(rms, |drums| {
+                let from = i * hop * channels;
+                mean_square(&drums[from..from + pcm.len()]).sqrt()
+            });
+            max_rms = max_rms.max(rms);
+            let onset = ((drum - previous) / (drum + 1e-7)).max(0.0);
+            previous = drum;
+            blocks.push(Block {
+                rms,
+                onset,
+                ..Block::default()
+            });
+        }
+        if max_rms > 1e-6 {
+            let spectrum = self
+                .spectrum
+                .take()
+                .filter(|s| s.rate == format.sample_rate())
+                .unwrap_or_else(|| Spectrum::new(format));
+            let spectrum = self.spectrum.insert(spectrum);
+            spectrum.reset();
+            let mono = downmix(track, &mut self.mono);
+            for (i, block) in blocks.iter_mut().enumerate() {
+                if i % 64 == 0 && context.expired() {
+                    return Ok(None);
+                }
+                spectrum.measure(mono, (i * hop + hop / 2).min(frames), block);
+                block.onset = block.onset.max(block.flux * 0.78);
+            }
+        }
+        let floor = (max_rms * 0.005).clamp(0.00001, 0.0006);
+        let quiet = |b: &&Block| b.rms <= floor;
+        let quiet_blocks = match side {
+            Boundary::Head => blocks.iter().take_while(quiet).count(),
+            Boundary::Tail => blocks.iter().rev().take_while(quiet).count(),
+        };
+        let quiet_frames = (quiet_blocks * hop).min(frames);
+        let (clear_frames, used_lyrics) = foreground::mark(track, side, hop, &mut blocks, floor)?;
+        let rhythm = if !track.beats.is_empty() {
+            Rhythm::supplied(track, track.beats)
+        } else {
+            rhythm::detect(track, &blocks, hop)
+        };
+        let (momentary, short_term) = loudness(track, side)?;
+        let info = Summary {
+            rhythm,
+            momentary,
+            short_term,
+            quiet_frames,
+            clear_frames,
+            used_lyrics,
+            used_vocal_stem: track.vocals.is_some(),
+        };
+        Ok(Some(Analyzed {
+            track,
+            side,
+            hop,
+            blocks,
+            info,
+        }))
+    }
+}
+
+pub(crate) fn mean_square(samples: &[f32]) -> f32 {
+    let mut sum = [0.0; 4];
+    let (chunks, rest) = samples.as_chunks::<4>();
+    for frame in chunks {
+        for i in 0..4 {
+            sum[i] += frame[i] * frame[i];
+        }
+    }
+    (sum.iter().sum::<f32>() + rest.iter().map(|x| x * x).sum::<f32>())
+        / samples.len().max(1) as f32
+}
+
+fn downmix<'a>(track: TrackView<'a>, buffer: &'a mut Vec<f32>) -> &'a [f32] {
+    if track.format.channels() == 1 {
+        return track.samples;
+    }
+    buffer.clear();
+    let pairs = track.samples.as_chunks::<2>().0;
+    buffer.extend(pairs.iter().map(|p| (p[0] + p[1]) * 0.5));
+    // A wide, opposite-polarity mix must not be mistaken for silence.
+    if mean_square(buffer) < 0.05 * mean_square(track.samples) {
+        for (out, pair) in buffer.iter_mut().zip(pairs) {
+            *out = (pair[0] - pair[1]) * 0.5;
+        }
+    }
+    buffer
+}
+
+fn loudness(track: TrackView<'_>, side: Boundary) -> Result<(f32, f32), Error> {
+    let format = track.format;
+    let n = track.frames().min(format.ms(3000));
+    let mut meter = EbuR128::new(format.channels() as u32, format.sample_rate(), Mode::S)?;
+    let from = if side == Boundary::Tail {
+        track.frames() - n
+    } else {
+        0
+    };
+    let pcm = track.window(from..from + n).samples;
+    let early = if side == Boundary::Head {
+        n.min(format.ms(400))
+    } else {
+        n
+    };
+    let (first, rest) = pcm.split_at(early * format.channels());
+    meter.add_frames_f32(first)?;
+    let momentary = meter.loudness_momentary()? as f32;
+    meter.add_frames_f32(rest)?;
+    Ok((momentary, meter.loudness_shortterm()? as f32))
+}

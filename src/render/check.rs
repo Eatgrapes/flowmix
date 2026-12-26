@@ -1,0 +1,110 @@
+use crate::{
+    Error, Format, Strategy,
+    analysis::mean_square,
+    plan::{Candidate, Pair},
+};
+use ebur128::{EbuR128, Mode};
+
+pub(super) fn peak(format: Format, audio: &[f32]) -> Result<f32, Error> {
+    let channels = format.channels() as u32;
+    let mut meter = EbuR128::new(channels, format.sample_rate(), Mode::TRUE_PEAK)?;
+    meter.add_frames_f32(audio)?;
+    // Drain the FIR used by the inter-sample peak detector.
+    meter.add_frames_f32(&[0.0; 32])?;
+    let mut peak = 0.0f32;
+    for ch in 0..channels {
+        peak = peak.max(meter.true_peak(ch)? as f32);
+    }
+    Ok(peak)
+}
+
+pub(super) fn control_peak(format: Format, audio: &mut [f32]) -> Result<Option<f32>, Error> {
+    if !audio.iter().all(|x| x.is_finite()) {
+        return Ok(None);
+    }
+    let initial = peak(format, audio)?;
+    if initial <= 0.999 {
+        return Ok(Some(initial));
+    }
+    if initial > 1.45 {
+        return Ok(None);
+    }
+    let channels = format.channels();
+    let n = audio.len() / channels;
+    let ramp = format.ms(20).min(n / 3).max(1);
+    let correction = 0.985 / initial - 1.0;
+    for (i, frame) in audio.chunks_exact_mut(channels).enumerate() {
+        let t = (i.min(n - i - 1) as f32 / ramp as f32).min(1.0);
+        let gain = 1.0 + correction * t;
+        for x in frame {
+            *x *= gain;
+        }
+    }
+    let final_peak = peak(format, audio)?;
+    Ok((final_peak <= 1.0).then_some(final_peak))
+}
+
+fn difference_db(x: f32, y: f32) -> f32 {
+    (10.0 * ((x + 1e-8) / (y + 1e-8)).log10()).abs()
+}
+
+/// Compare the candidate and the original join in the same source context.
+/// A silent portion in both sources incurs no cancellation penalty.
+pub(super) fn evaluate(pair: &Pair<'_>, plan: &Candidate, audio: &[f32]) -> f32 {
+    let format = pair.a.track.format;
+    let channels = format.channels();
+    let a = pair.a.track.samples;
+    let b = pair.b.track.samples;
+    let width = format.ms(30) * channels;
+    let rms_a = mean_square(&a[a.len() - width.min(a.len())..]);
+    let rms_b = mean_square(&b[..width.min(b.len())]);
+    let jump = difference_db(rms_a, rms_b).min(24.0);
+    let edge = a[a.len() - channels..]
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max);
+    let mut penalty = 0.0f32;
+    let mut prior = None;
+    let mut worst = 0.0f32;
+    let mut gaps = 0usize;
+    let mut active = 0usize;
+    for (i, chunk) in audio.chunks(width).enumerate() {
+        let energy = mean_square(chunk);
+        let frame = (i * width + chunk.len() / 2) / channels;
+        let frame = frame.min(plan.time.frames() - 1);
+        if let Some(last) = prior {
+            worst = worst.max(difference_db(last, energy).min(24.0));
+        }
+        prior = Some(energy);
+        if let (Some(x), Some(y)) = (plan.time.a.position(frame), plan.time.b.position(frame)) {
+            let frame_a = pair.a.edge(plan.time.a.consumed - x - 1);
+            let frame_b = pair.b.edge(y);
+            let quiet = frame_a.rms.min(frame_b.rms);
+            let loud = frame_a.rms.max(frame_b.rms);
+            if quiet > 0.001 {
+                active += 1;
+                if energy < quiet * quiet * 0.12 {
+                    gaps += 1;
+                }
+                if energy > loud * loud * 3.5 {
+                    penalty += 0.015;
+                }
+            }
+        }
+    }
+    if active > 0 {
+        penalty += 1.5 * gaps as f32 / active as f32;
+    }
+    let original_click = (edge / ((rms_a + rms_b).sqrt() + 1e-4)).min(3.0);
+    let seamless =
+        edge < 0.002 && jump < 1.5 && pair.a.info.quiet_frames + pair.b.info.quiet_frames == 0;
+    let continuity = if seamless && plan.strategy != Strategy::BeatMatch {
+        0.43
+    } else {
+        0.0
+    };
+    plan.benefit + 0.035 * original_click + (jump - worst).clamp(-12.0, 12.0) * 0.008
+        - penalty
+        - continuity
+}

@@ -1,0 +1,234 @@
+mod beat;
+mod score;
+
+use crate::{
+    Analyzed, Context, Reason, Strategy,
+    playback::{Clock, Timeline},
+};
+use std::ops::Range;
+
+pub(crate) struct Candidate {
+    pub strategy: Strategy,
+    pub time: Timeline,
+    pub fade: Range<usize>,
+    pub bass_swap: bool,
+    pub benefit: f32,
+}
+
+impl Candidate {
+    pub fn reason(&self) -> Reason {
+        match self.strategy {
+            Strategy::Gapless => Reason::OriginalPreferred,
+            Strategy::Crossfade => Reason::SmoothEnvelope,
+            Strategy::Phrase => Reason::AlignedPhrases,
+            Strategy::BeatMatch => Reason::StableBeatGrid,
+            Strategy::ReverbTail => Reason::DecayingTail,
+            Strategy::PercussionFill => Reason::RhythmicGap,
+            Strategy::Skip => Reason::UserSkip,
+        }
+    }
+}
+
+pub(crate) struct Pair<'a> {
+    pub a: &'a Analyzed<'a>,
+    pub b: &'a Analyzed<'a>,
+    pub available_a: usize,
+    pub limit: usize,
+}
+
+impl<'a> Pair<'a> {
+    pub fn new(a: &'a Analyzed<'a>, b: &'a Analyzed<'a>, context: Context) -> Self {
+        let available_a = (a.track.end() - context.committed_until.max(a.track.start)) as usize;
+        Self {
+            a,
+            b,
+            available_a,
+            limit: context.limit(a.track.format),
+        }
+    }
+
+    pub fn baseline(&self) -> Reason {
+        let guard = self.a.track.format.ms(10);
+        if self.a.info.clear_frames.min(self.b.info.clear_frames) < guard {
+            Reason::ProtectedVocals
+        } else {
+            Reason::OriginalPreferred
+        }
+    }
+
+    fn overlap(&self, strategy: Strategy, time: Timeline) -> Option<Candidate> {
+        let format = self.a.track.format;
+        let frames = time.frames();
+        if frames < format.ms(10)
+            || frames > self.limit
+            || time.a.consumed > self.available_a
+            || time.b.consumed > self.b.track.frames()
+        {
+            return None;
+        }
+        let clear_a = self.a.info.clear_frames;
+        let clear_b = self.b.info.clear_frames;
+        let start = time.a.output_at(time.a.consumed.saturating_sub(clear_a));
+        let end = time.b.output_at(clear_b);
+        let minimum = format.ms(10);
+        let both_vocal = clear_a < self.a.track.frames() && clear_b < self.b.track.frames();
+        let distance = if both_vocal { format.ms(120) } else { minimum };
+        if end.saturating_sub(start) < minimum
+            || (both_vocal && clear_a + clear_b < frames + distance)
+        {
+            return None;
+        }
+        let (benefit, bass_swap) = score::overlap(self, strategy, &time)?;
+        let muted_a = self.a.info.quiet_frames.min(frames);
+        let muted_b = self.b.info.quiet_frames.min(frames);
+        let fade = if muted_a + muted_b + minimum < frames {
+            start.max(muted_b)..end.min(frames - muted_a)
+        } else {
+            start..end
+        };
+        let fade = if fade.len() >= minimum {
+            fade
+        } else {
+            start..end
+        };
+        Some(Candidate {
+            strategy,
+            time,
+            fade,
+            bass_swap,
+            benefit,
+        })
+    }
+
+    pub fn candidates(&self) -> Vec<Candidate> {
+        let f = self.a.track.format;
+        let mut result = Vec::with_capacity(5);
+        let room = self.available_a.min(self.b.track.frames()).min(self.limit);
+        if room < f.ms(10)
+            || self.a.info.quiet_frames == self.a.track.frames()
+            || self.b.info.quiet_frames == self.b.track.frames()
+        {
+            return result;
+        }
+        let quiet = self.a.info.quiet_frames + self.b.info.quiet_frames;
+        if let Some(aligned) = beat::aligned(self) {
+            result.push(aligned);
+        }
+        let max_clear =
+            (self.a.info.clear_frames + self.b.info.clear_frames).saturating_sub(f.ms(120));
+        let lens = [
+            f.ms(55),
+            f.ms(240),
+            f.ms(950),
+            f.ms(2500),
+            f.ms(4200),
+            max_clear,
+            quiet.saturating_sub(f.ms(90)),
+        ];
+        let mut simple = Vec::new();
+        for len in lens {
+            let len = len.min(room);
+            if simple.iter().any(|c: &Candidate| c.time.frames() == len) {
+                continue;
+            }
+            if let Some(c) = self.overlap(Strategy::Crossfade, Timeline::overlap(len)) {
+                simple.push(c);
+            }
+        }
+        simple.sort_unstable_by(|a, b| b.benefit.total_cmp(&a.benefit));
+        if let Some(best) = simple.first() {
+            let len = best.time.frames();
+            if let Some(short) = simple
+                .iter()
+                .position(|c| c.time.frames() < len / 2 && c.time.frames() <= f.ms(250))
+            {
+                result.push(simple.remove(short));
+            }
+            result.push(simple.remove(0));
+        }
+        if let Some(phrase) = self.phrase(room) {
+            result.push(phrase);
+        }
+        if let Some(bridge) = self.bridge(room) {
+            result.push(bridge);
+        }
+        result.sort_unstable_by(|a, b| b.benefit.total_cmp(&a.benefit));
+        result.truncate(3);
+        result
+    }
+
+    fn phrase(&self, room: usize) -> Option<Candidate> {
+        let f = self.a.track.format;
+        let boundary = |track: &Analyzed<'_>| {
+            let max = track.span(room).iter().map(|b| b.rms).fold(0.0, f32::max);
+            (f.ms(100)..room)
+                .step_by(track.hop)
+                .filter(|&i| {
+                    let b = track.edge(i);
+                    b.rms < max * 0.24 && track.edge(i + f.ms(80)).rms > b.rms * 2.5
+                })
+                .find(|&i| track.edge(i + f.ms(80)).rms > max * 0.28)
+        };
+        let a = boundary(self.a);
+        let b = boundary(self.b);
+        if a.is_none() && b.is_none() {
+            return None;
+        }
+        let duration = a.unwrap_or(0) + b.unwrap_or(0) + f.ms(75);
+        let mut c = self.overlap(Strategy::Phrase, Timeline::overlap(duration.min(room)))?;
+        c.benefit += 0.13;
+        Some(c)
+    }
+
+    fn bridge(&self, room: usize) -> Option<Candidate> {
+        let f = self.a.track.format;
+        let outgoing = self.a.info.clear_frames;
+        if room < f.ms(550) || outgoing < f.ms(500) || self.a.info.quiet_frames > f.ms(100) {
+            return None;
+        }
+        let recent = self.a.span(f.ms(500));
+        let peak = recent.iter().map(|b| b.rms).fold(0.0, f32::max);
+        let end = self.a.edge(0);
+        if peak < 0.001 || end.voice > 0.25 {
+            return None;
+        }
+        let gap = self.b.info.quiet_frames;
+        let mut bridge = Strategy::ReverbTail;
+        let mut length = f.ms(450);
+        let mut benefit = 0.32;
+        if let Some(r) = &self.a.info.rhythm
+            && r.confidence() >= 0.78
+            && gap > f.ms(350)
+            && self.a.track.drums.is_some()
+        {
+            let beat = (60.0 * f.sample_rate() as f32 / r.bpm()).round() as usize;
+            if gap >= beat * 3 / 4 && beat <= room && beat <= outgoing {
+                bridge = Strategy::PercussionFill;
+                length = beat;
+                benefit = 0.65;
+            }
+        }
+        if bridge == Strategy::ReverbTail {
+            if end.rms > peak * 0.78 || end.rms < 0.0001 || end.bass > 0.82 {
+                return None;
+            }
+            benefit += (gap as f32 / f.ms(700) as f32).min(1.0) * 0.25;
+        }
+        let tail = length.min(self.available_a);
+        let head = length.min(self.b.track.frames()).min(self.limit - tail);
+        if head < f.ms(100) {
+            return None;
+        }
+        let time = Timeline {
+            a: Clock::linear(0, tail),
+            b: Clock::linear(tail, head),
+        };
+        Some(Candidate {
+            strategy: bridge,
+            time,
+            fade: tail..tail + head,
+            bass_swap: false,
+            benefit,
+        })
+    }
+}

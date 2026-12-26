@@ -1,0 +1,155 @@
+use crate::{Format, plan::Candidate};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+pub(super) fn smooth(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+#[derive(Default, Clone, Copy)]
+struct Stats {
+    a: f32,
+    b: f32,
+    ab: f32,
+}
+
+impl Stats {
+    fn measure(left: &[f32], right: &[f32]) -> Self {
+        let mut s = Self::default();
+        for (&a, &b) in left.iter().zip(right) {
+            s.a += a * a;
+            s.b += b * b;
+            s.ab += a * b;
+        }
+        let norm = 1.0 / left.len().max(1) as f32;
+        Self {
+            a: s.a * norm,
+            b: s.b * norm,
+            ab: s.ab * norm,
+        }
+    }
+
+    fn correction(self, a: f32, b: f32) -> f32 {
+        let power = a * a * self.a + b * b * self.b;
+        if power < 1e-8 {
+            return 1.0;
+        }
+        // Never boost a phase null. It is safer to reject a cancelled mix.
+        (power / (power + 2.0 * a * b * self.ab.max(0.0))).sqrt()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Envelope {
+    from: usize,
+    width: usize,
+    switch: f32,
+    low_width: f32,
+    balance: f32,
+    swap: bool,
+}
+
+impl Envelope {
+    fn new(plan: &Candidate, format: Format, level_difference: f32) -> Self {
+        let width = plan.fade.len().saturating_sub(1).max(1);
+        let mut point = plan.fade.start + width / 2;
+        let a = &plan.time.a;
+        if let Some(warp) = &a.warp {
+            point = a.output_at(warp.lead + warp.beats[warp.beats.len() / 2]);
+        }
+        let low_width = format.ms(360).min(width / 2).max(1) as f32;
+        let switch = (point as f32).clamp(
+            plan.fade.start as f32 + low_width / 2.0,
+            (plan.fade.start + width) as f32 - low_width / 2.0,
+        );
+        let balance = if level_difference.is_finite() {
+            (level_difference / 36.0).clamp(-0.20, 0.20)
+        } else {
+            0.0
+        };
+        Self {
+            from: plan.fade.start,
+            width,
+            switch,
+            low_width,
+            balance,
+            swap: plan.bass_swap,
+        }
+    }
+
+    fn gains(&self, frame: usize, stats: Stats) -> [f32; 4] {
+        let t = frame.saturating_sub(self.from) as f32 / self.width as f32;
+        if t <= 0.0 {
+            return [1.0, 0.0, 0.0, 0.0];
+        }
+        if t >= 1.0 {
+            return [0.0, 1.0, 0.0, 0.0];
+        }
+        let x = smooth(t + self.balance * t * (1.0 - t));
+        let (b, a) = (FRAC_PI_2 * x).sin_cos();
+        let correction = stats.correction(a, b);
+        let (a, b) = (a * correction, b * correction);
+        if !self.swap {
+            return [a, b, 0.0, 0.0];
+        }
+        let low = smooth(0.5 + (frame as f32 - self.switch) / self.low_width);
+        let (lb, la) = (FRAC_PI_2 * low).sin_cos();
+        let corr = stats.correction(la, lb);
+        [a, b, la * corr - a, lb * corr - b]
+    }
+}
+
+pub(super) fn mix(
+    a: &[f32],
+    b: &[f32],
+    output: &mut [f32],
+    format: Format,
+    plan: &Candidate,
+    level_difference: f32,
+) {
+    let channels = format.channels();
+    let frames = output.len() / channels;
+    let envelope = Envelope::new(plan, format, level_difference);
+    let mut low_a = [0.0; 2];
+    let mut low_b = [0.0; 2];
+    let pole = 1.0 - (-TAU * 145.0 / format.sample_rate() as f32).exp();
+    let radius = format.ms(45);
+    let step = format.ms(10).min(envelope.width / 4).max(1);
+    let mut gains = [1.0, 0.0, 0.0, 0.0];
+    let mut begin = 0;
+    while begin + 1 < frames {
+        let mut end = (begin + step).min(frames - 1);
+        for boundary in [plan.fade.start, plan.fade.end - 1] {
+            if boundary > begin {
+                end = end.min(boundary);
+            }
+        }
+        let range = end.saturating_sub(radius) * channels..(end + radius).min(frames) * channels;
+        let stats = if begin < plan.fade.end && end > plan.fade.start {
+            Stats::measure(&a[range.clone()], &b[range])
+        } else {
+            Stats::default()
+        };
+        let next = envelope.gains(end, stats);
+        let step_gain: [f32; 4] =
+            std::array::from_fn(|j| (next[j] - gains[j]) / (end - begin) as f32);
+        for i in begin..end {
+            for ch in 0..channels {
+                let j = i * channels + ch;
+                let mut sample = a[j] * gains[0] + b[j] * gains[1];
+                if plan.bass_swap {
+                    low_a[ch] += pole * (a[j] - low_a[ch]);
+                    low_b[ch] += pole * (b[j] - low_b[ch]);
+                    sample += gains[2] * low_a[ch] + gains[3] * low_b[ch];
+                }
+                output[j] = sample;
+            }
+            for j in 0..4 {
+                gains[j] += step_gain[j];
+            }
+        }
+        gains = next;
+        begin = end;
+    }
+    output[(frames - 1) * channels..].copy_from_slice(&b[(frames - 1) * channels..]);
+}
