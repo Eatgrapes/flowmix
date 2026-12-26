@@ -16,16 +16,37 @@ pub(crate) struct Models {
     cache: [Option<Prediction>; 2],
 }
 
-type Key = (Format, u64, usize, u128);
+type Key = (Format, usize, u128);
 
 pub(super) struct Prediction {
     key: Key,
+    start: u64,
     beats: Option<Vec<Beat>>,
     pub(super) vocals: Option<Arc<Vec<f32>>>,
     descriptors: Option<(Arc<Vec<Block>>, Summary)>,
 }
 
 impl Prediction {
+    fn rebase(&mut self, start: u64) {
+        if self.start == start {
+            return;
+        }
+        let shift = |beats: &mut [Beat]| {
+            for beat in beats {
+                beat.frame = start + (beat.frame - self.start);
+            }
+        };
+        if let Some(beats) = &mut self.beats {
+            shift(beats);
+        }
+        if let Some((_, summary)) = &mut self.descriptors
+            && let Some(rhythm) = &mut summary.rhythm
+        {
+            shift(&mut rhythm.beats);
+        }
+        self.start = start;
+    }
+
     fn plain(track: TrackView<'_>) -> bool {
         #[cfg(feature = "lyrics")]
         if !track.lyrics.is_empty() {
@@ -77,11 +98,11 @@ impl Inference {
         }
         // Decoders reuse buffers. Fingerprint all samples without retaining a PCM copy.
         let hash = xxhash_rust::xxh3::xxh3_128(bytemuck::cast_slice(track.samples));
-        Some((track.format, track.start, track.frames(), hash))
+        Some((track.format, track.frames(), hash))
     }
 
     pub(super) fn recall<'a>(
-        &self,
+        &mut self,
         key: Key,
         track: TrackView<'a>,
         side: Boundary,
@@ -89,9 +110,13 @@ impl Inference {
         let Self::Loaded(models) = self else {
             return None;
         };
-        let prediction = models.cache[side as usize].as_ref()?;
+        let prediction = models.cache[side as usize].as_mut()?;
+        if prediction.key != key || !Prediction::plain(track) {
+            return None;
+        }
+        prediction.rebase(track.start);
         let (blocks, info) = prediction.descriptors.as_ref()?;
-        (prediction.key == key && Prediction::plain(track)).then(|| Analyzed {
+        Some(Analyzed {
             track,
             side,
             hop: track.format.ms(10),
@@ -124,16 +149,27 @@ impl Inference {
         let Self::Loaded(models) = self else {
             return Ok(None);
         };
-        let slot = &mut models.cache[side as usize];
+        let [head, tail] = &mut models.cache;
+        let (slot, other) = match side {
+            Boundary::Head => (head, tail),
+            Boundary::Tail => (tail, head),
+        };
         if slot.as_ref().is_some_and(|p| p.key != key) {
             *slot = None;
         }
-        let prediction = slot.get_or_insert_with(|| Prediction {
-            key,
-            beats: None,
-            vocals: None,
-            descriptors: None,
+        let prediction = slot.get_or_insert_with(|| {
+            // Short tracks can have identical head and tail PCM. Share the
+            // predictions, but measure quiet spans and foreground per side.
+            let same = other.as_ref().filter(|p| p.key == key);
+            Prediction {
+                key,
+                start: same.map_or(track.start, |p| p.start),
+                beats: same.and_then(|p| p.beats.clone()),
+                vocals: same.and_then(|p| p.vocals.clone()),
+                descriptors: None,
+            }
         });
+        prediction.rebase(track.start);
         if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
             let beats = models.beats.infer(track, Some(mono), context);
             if context.expired() {
