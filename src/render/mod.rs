@@ -25,9 +25,16 @@ impl Renderer {
         let format = pair.a.track.format;
         let end = pair.a.track.end();
         let mut winner = Prepared::direct(format, end, pair.baseline());
+        let reference = check::Reference::new(&pair);
         let mut best = 0.095;
         let mut evaluated = 0;
         for plan in pair.candidates() {
+            if (plan.strategy == Strategy::StemBlend
+                && winner.decision.strategy == Strategy::AutoMix)
+                || !reference.can_beat(&plan, best)
+            {
+                continue;
+            }
             if context.expired() || !self.render(&pair, &plan, context) {
                 break;
             }
@@ -40,7 +47,7 @@ impl Renderer {
             else {
                 continue;
             };
-            let score = check::evaluate(&pair, &plan, &self.scratch);
+            let score = reference.evaluate(&pair, &plan, &self.scratch);
             if score > best {
                 best = score;
                 let decision = Decision {

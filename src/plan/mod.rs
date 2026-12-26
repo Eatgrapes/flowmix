@@ -135,8 +135,10 @@ impl<'a> Pair<'a> {
             return result;
         }
         let quiet = self.a.info.quiet_frames + self.b.info.quiet_frames;
-        if let Some(blend) = stems::plan(self) {
+        let mut fallback = None;
+        if let Some((blend, intro)) = stems::plan(self) {
             result.push(blend);
+            fallback = intro;
         }
         if let Some(aligned) = beat::aligned(self).or_else(|| beat::handoff(self, room)) {
             result.push(aligned);
@@ -185,6 +187,8 @@ impl<'a> Pair<'a> {
         }
         result.sort_unstable_by(|a, b| b.benefit.total_cmp(&a.benefit));
         result.truncate(3);
+        // Keep a full-timeline blend available if the early cut loses after rendering.
+        result.extend(fallback);
         result
     }
 

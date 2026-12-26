@@ -32,7 +32,7 @@ struct Grid<'a> {
     bar: usize,
 }
 
-pub(super) fn plan(pair: &Pair<'_>) -> Option<Candidate> {
+pub(super) fn plan(pair: &Pair<'_>) -> Option<(Candidate, Option<Candidate>)> {
     pair.a.vocals()?;
     pair.b.vocals()?;
     let left = pair.a.info.rhythm.as_ref()?;
@@ -52,12 +52,13 @@ pub(super) fn plan(pair: &Pair<'_>) -> Option<Candidate> {
         beat,
         bar: beat * meter,
     };
+    let intro = grid.intro(pair);
     if pair.window > 0
         && let Some(cut) = grid.cut(pair)
     {
-        return Some(cut);
+        return Some((cut, intro));
     }
-    grid.intro(pair)
+    Some((intro?, None))
 }
 
 fn section<'a>(edge: &'a Analyzed<'_>, from: usize, to: usize) -> &'a [Block] {
