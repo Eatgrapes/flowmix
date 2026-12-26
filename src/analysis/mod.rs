@@ -1,9 +1,13 @@
 mod foreground;
+#[cfg(feature = "ai")]
+mod inference;
 #[cfg(feature = "neural-beats")]
 mod neural;
 mod rhythm;
 mod spectrum;
 
+#[cfg(feature = "ai")]
+pub(crate) use inference::Inference;
 #[cfg(feature = "neural-beats")]
 pub use neural::NeuralBeats;
 pub use rhythm::Rhythm;
@@ -30,6 +34,8 @@ pub struct Summary {
     pub clear_frames: usize,
     pub used_lyrics: bool,
     pub used_vocal_stem: bool,
+    /// At least one local model was run for this boundary.
+    pub used_ai: bool,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -81,6 +87,8 @@ impl Analyzed<'_> {
 pub(crate) struct Analyzer {
     spectrum: Option<Spectrum>,
     mono: Vec<f32>,
+    #[cfg(feature = "ai")]
+    pub(crate) inference: Inference,
 }
 
 impl Analyzer {
@@ -149,9 +157,25 @@ impl Analyzer {
             Boundary::Head => (quiet_blocks * hop).min(frames),
             Boundary::Tail => frames.saturating_sub((blocks.len() - quiet_blocks) * hop),
         };
-        let (clear_frames, used_lyrics) = foreground::mark(track, side, hop, &mut blocks, floor)?;
-        let rhythm = if !track.beats.is_empty() {
-            Rhythm::supplied(track, track.beats)
+        #[cfg(feature = "ai")]
+        let prediction = if max_rms > 1e-6 && frames >= format.ms(1000) {
+            self.inference.predict(track, context)?
+        } else {
+            None
+        };
+        if context.expired() {
+            return Ok(None);
+        }
+        #[cfg(feature = "ai")]
+        let (input, used_ai) = (
+            prediction.as_ref().map_or(track, |p| p.attach(track)),
+            prediction.is_some(),
+        );
+        #[cfg(not(feature = "ai"))]
+        let (input, used_ai) = (track, false);
+        let (clear_frames, used_lyrics) = foreground::mark(input, side, hop, &mut blocks, floor)?;
+        let rhythm = if !input.beats.is_empty() {
+            Rhythm::supplied(input, input.beats)
         } else {
             rhythm::detect(track, &blocks, hop)
         };
@@ -163,7 +187,8 @@ impl Analyzer {
             quiet_frames,
             clear_frames,
             used_lyrics,
-            used_vocal_stem: track.vocals.is_some(),
+            used_vocal_stem: input.vocals.is_some(),
+            used_ai,
         };
         Ok(Some(Analyzed {
             track,

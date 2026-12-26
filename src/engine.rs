@@ -12,6 +12,22 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Require both local AI models. Load once and reuse the engine on a worker.
+    #[cfg(feature = "ai")]
+    pub fn with_models(directory: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        let mut engine = Self::default();
+        engine.analyzer.inference = crate::analysis::Inference::load(directory.as_ref())?;
+        Ok(engine)
+    }
+
+    /// Disable model discovery and inference, even when weights are installed.
+    #[cfg(feature = "ai")]
+    pub fn dsp() -> Self {
+        let mut engine = Self::default();
+        engine.analyzer.inference = crate::analysis::Inference::Off;
+        engine
+    }
+
     /// Prepare an original join, a rendered transition, or a manual skip.
     /// The host must only enqueue a result while its queue revision is current.
     pub fn prepare(

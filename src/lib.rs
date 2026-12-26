@@ -32,14 +32,25 @@
 //!
 //! # Cargo features
 //!
+//! - `ai` (default) enables Beat This! and Spleeter. On first use, the default
+//!   engine checks `FLOWMIX_MODEL_DIR`, then `./models` in the working directory.
+//!   Without configured or installed weights it uses signal analysis. To require
+//!   models use `Engine::with_models(dir)`. To skip discovery use `Engine::dsp()`.
+//!   Caller-supplied beats and vocals take precedence. Inference runs on the
+//!   preparation worker, so pre-analyze both edges before a playback deadline.
 //! - `stretch` (default) enables pitch-preserving tempo alignment. Without it,
 //!   the planner can still align beats that play at the same speed.
 //! - `lyrics` accepts borrowed `lyrics::Cue` values via `TrackView::with_lyrics`.
 //!   `lyrics-lrc`, `lyrics-synced`, `lyrics-ttml` and `lyrics-subtitles` each
 //!   enable this input and only their own format adapters.
-//! - `neural-beats` and `separation` provide explicit worker-side inference.
-//!   Load local weights, then pass the results to [`TrackView::with_beats`]
-//!   or [`TrackView::with_stems`]. The engine never downloads a model.
+//! - `neural-beats` and `separation` can also be enabled separately for manual
+//!   inference with [`TrackView::with_beats`] and [`TrackView::with_stems`].
+//!   The engine never downloads a model.
+//!
+//! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3 b.flac
+//! mix.wav --compare` writes AI, DSP and untouched-timeline previews. Put
+//! `mel_spectrogram.onnx`, `beat_this_small.onnx`, `vocals.onnx` and
+//! `accompaniment.onnx` in `models/` or set `FLOWMIX_MODEL_DIR`.
 
 mod analysis;
 mod audio;
