@@ -3,6 +3,14 @@ name = "flowmix"
 version = "0.1.0"
 edition = "2024"
 description = "Content-aware, sample-accurate music transitions for PCM players"
+license = "MIT"
+repository = "https://github.com/Eatgrapes/flowmix"
+keywords = ["audio", "music", "crossfade", "beat-tracking", "automix"]
+categories = ["multimedia::audio"]
+include = ["/src/**", "/examples/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["stretch", "ai"]

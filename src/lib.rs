@@ -35,14 +35,31 @@
 //! keep their full timeline. Opt into early exits and intro skips with
 //! `Mode::AutoMix { window: std::time::Duration::from_secs(30) }`.
 //! The search window bounds each source independently. [`Context::max_duration`]
-//! bounds the rendered mix. Consecutive album cuts stay untouched in either mode.
+//! bounds the rendered mix and defaults to eight seconds. If an early cut
+//! sounds worse by the planner's continuity and level checks, it can still
+//! layer the intro without skipping audio. Consecutive album cuts stay untouched.
+//!
+//! # CPU and memory
+//!
+//! Each engine with loaded models caches the last head and tail, each at most
+//! 30 seconds. It checks PCM content before reusing predictions, even if the
+//! decoder writes new samples into an existing buffer. Changes to lyrics,
+//! supplied beats or stems are applied when computing the descriptors.
+//! Keep an [`Analyzed`] value to replan without scanning those samples again.
+//!
+//! Inference shares a thread pool across engines. Its default size is one
+//! quarter of the available parallelism, rounded up and capped at four.
+//! Set `RTEN_NUM_THREADS` before the first inference to override this.
+//! Deadlines are cooperative. Schedule analysis off the audio thread and
+//! check [`Reason::Deadline`] before enqueuing the result.
 //!
 //! # Cargo features
 //!
 //! - `ai` (default) enables Beat This! and Spleeter. On first use, the default
 //!   engine checks `FLOWMIX_MODEL_DIR`, then `./models` in the working directory.
-//!   Without configured or installed weights it uses signal analysis. To require
-//!   models use `Engine::with_models(dir)`. To skip discovery use `Engine::dsp()`.
+//!   Without a configured directory or detected weights it uses signal analysis.
+//!   Invalid or incomplete configured models return an error. To require models,
+//!   use `Engine::with_models(dir)`. To skip discovery use `Engine::dsp()`.
 //!   Caller-supplied beats and vocals take precedence. Inference runs on the
 //!   preparation worker, so pre-analyze both edges before a playback deadline.
 //! - `stretch` (default) enables pitch-preserving tempo alignment. Without it,
@@ -54,11 +71,14 @@
 //!   inference with [`TrackView::with_beats`] and [`TrackView::with_stems`].
 //!   The engine never downloads a model.
 //!
+//! # Listening example
+//!
 //! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3 b.flac
 //! mix.wav --compare` writes AI, DSP and untouched-timeline previews. Put
 //! `mel_spectrogram.onnx`, `beat_this_small.onnx`, `vocals.onnx` and
 //! `accompaniment.onnx` in `models/` or set `FLOWMIX_MODEL_DIR`. Add
 //! `--automix 30` to search the last and first 30 seconds for a phrase cut.
+//! Use `--dsp` instead of `--compare` to run without weights.
 
 mod analysis;
 mod audio;
