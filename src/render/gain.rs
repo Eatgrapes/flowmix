@@ -1,4 +1,4 @@
-use crate::{Format, plan::Candidate};
+use crate::{Format, Strategy, plan::Candidate};
 use std::{
     f32::consts::{FRAC_PI_2, TAU},
     ops::Range,
@@ -117,6 +117,24 @@ pub(super) fn mix(
 ) {
     let channels = format.channels();
     let frames = output.len() / channels;
+    if plan.strategy == Strategy::BeatHandoff {
+        // Both edge ramps are inside measured silence. Keep the pickup and
+        // the entire audible decay at their original gain.
+        for ((out, x), y) in output.iter_mut().zip(a).zip(b) {
+            *out = x + y;
+        }
+        let ramp = format.ms(5);
+        for i in 0..ramp {
+            let gain = smooth(i as f32 / ramp as f32);
+            for ch in 0..channels {
+                let head = i * channels + ch;
+                let tail = (frames - 1 - i) * channels + ch;
+                output[head] = a[head] + gain * b[head];
+                output[tail] = b[tail] + gain * a[tail];
+            }
+        }
+        return;
+    }
     let envelope = Envelope::new(plan, format, level_difference);
     let mut low_a = [0.0; 2];
     let mut low_b = [0.0; 2];

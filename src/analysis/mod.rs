@@ -75,10 +75,11 @@ impl Analyzed<'_> {
     }
 
     pub(crate) fn span(&self, frames: usize) -> &[Block] {
-        let count = frames.div_ceil(self.hop).min(self.blocks.len());
+        let frames = frames.min(self.track.frames());
         match self.side {
-            Boundary::Head => &self.blocks[..count],
-            Boundary::Tail => &self.blocks[self.blocks.len() - count..],
+            Boundary::Head => &self.blocks[..frames.div_ceil(self.hop)],
+            Boundary::Tail if frames == 0 => &[],
+            Boundary::Tail => &self.blocks[(self.track.frames() - frames) / self.hop..],
         }
     }
 }

@@ -54,7 +54,7 @@ pub(super) fn overlap(
     let bass_cost = bass * if swap { 0.06 } else { 0.34 };
     let risk = (1.1 * voices + 0.88 * harmony + 0.42 * collisions + bass_cost) / count;
     let rhythmic = match (&pair.a.info.rhythm, &pair.b.info.rhythm) {
-        (Some(a), Some(b)) if strategy != Strategy::BeatMatch => {
+        (Some(a), Some(b)) if !matches!(strategy, Strategy::BeatMatch | Strategy::BeatHandoff) => {
             let mismatch = ((a.bpm() / b.bpm() - 1.0).abs() * 10.0).min(1.0);
             open * (0.16 + 0.5 * mismatch) * a.confidence().min(b.confidence())
         }

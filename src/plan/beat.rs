@@ -1,4 +1,4 @@
-use super::{Candidate, Pair};
+use super::{Candidate, Pair, score};
 use crate::{
     Analyzed, Beat, Strategy,
     analysis::mean_square,
@@ -165,6 +165,78 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
         }
     }
     best
+}
+
+pub(super) fn handoff(pair: &Pair<'_>, room: usize) -> Option<Candidate> {
+    let (a, b) = (pair.a, pair.b);
+    let f = a.track.format;
+    let (ra, rb) = (a.info.rhythm.as_ref()?, b.info.rhythm.as_ref()?);
+    let confidence = ra.confidence().min(rb.confidence());
+    let meter = ra.beats_per_bar()?;
+    let first = rb.beats().first()?;
+    let period = (60.0 * f.sample_rate() as f64 / f64::from(ra.bpm())).round() as usize;
+    let pickup = first.frame as usize;
+    if confidence < 0.8
+        || (ra.bpm() / rb.bpm() - 1.0).abs() > 0.015
+        || rb.beats_per_bar()? != meter
+        || !first.downbeat
+        || pickup.abs_diff(b.info.quiet_frames) > period / 2
+        || b.info.quiet_frames < f.ms(5)
+        || a.info.quiet_frames < period / 2
+    {
+        return None;
+    }
+
+    // The detector can keep counting beats in the reverb. Anchor the pulse
+    // near the last strong event, not the last prediction in the file.
+    let recent = a.span(a.info.quiet_frames + 2 * meter * period);
+    let peak = recent.iter().map(|x| x.rms).fold(0.0, f32::max);
+    let last = recent.iter().rposition(|x| x.rms > peak * 0.125)?;
+    let active_end = (a.blocks.len() - recent.len() + last + 1) * a.hop;
+    let decay = a.track.frames().saturating_sub(active_end);
+    let trail = ra
+        .beats()
+        .iter()
+        .map(|beat| (a.track.end() - beat.frame) as usize)
+        .min_by_key(|d| d.abs_diff(decay))?;
+    if trail.abs_diff(decay) > period / 2 {
+        return None;
+    }
+    let intro = b
+        .span(pickup + period)
+        .iter()
+        .map(|x| x.rms)
+        .fold(0.0, f32::max);
+    let ceiling = (peak * 0.06).min(intro * 0.125);
+    let guard = f.ms(120);
+    let clear = if a.info.used_lyrics {
+        decay.min(a.info.clear_frames)
+    } else {
+        decay
+    };
+    let available = (clear + b.info.clear_frames.min(b.info.quiet_frames)).saturating_sub(guard);
+    for beats in 1..=meter {
+        let len = (trail + pickup).checked_sub(beats * period)?;
+        let tail = len.checked_sub(b.info.quiet_frames)?;
+        if tail < a.info.quiet_frames.saturating_sub(guard).max(f.ms(5)) {
+            break;
+        }
+        if len > room.min(available) || a.span(tail).iter().any(|x| x.rms > ceiling) {
+            continue;
+        }
+        let time = Timeline::overlap(len);
+        let strategy = Strategy::BeatHandoff;
+        let (benefit, _) = score::overlap(pair, strategy, &time)?;
+        return Some(Candidate {
+            strategy,
+            time,
+            fade: 0..len,
+            drum_hit: None,
+            bass_swap: false,
+            benefit: benefit + 0.39 * confidence,
+        });
+    }
+    None
 }
 
 fn stable(beats: &[usize], span: usize, bend: f64) -> bool {

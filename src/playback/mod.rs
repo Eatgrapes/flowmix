@@ -16,6 +16,8 @@ pub enum Strategy {
     Crossfade,
     Phrase,
     BeatMatch,
+    /// Let a quiet tail ring out while the next track enters on the pulse.
+    BeatHandoff,
     ReverbTail,
     PercussionFill,
     Skip,

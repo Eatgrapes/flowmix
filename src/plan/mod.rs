@@ -20,7 +20,7 @@ impl Candidate {
             Strategy::Declick => Reason::Discontinuity,
             Strategy::Crossfade => Reason::SmoothEnvelope,
             Strategy::Phrase => Reason::AlignedPhrases,
-            Strategy::BeatMatch => Reason::StableBeatGrid,
+            Strategy::BeatMatch | Strategy::BeatHandoff => Reason::StableBeatGrid,
             Strategy::ReverbTail => Reason::DecayingTail,
             Strategy::PercussionFill => Reason::RhythmicGap,
             Strategy::Skip => Reason::UserSkip,
@@ -120,7 +120,7 @@ impl<'a> Pair<'a> {
             return result;
         }
         let quiet = self.a.info.quiet_frames + self.b.info.quiet_frames;
-        if let Some(aligned) = beat::aligned(self) {
+        if let Some(aligned) = beat::aligned(self).or_else(|| beat::handoff(self, room)) {
             result.push(aligned);
         }
         let max_clear =
