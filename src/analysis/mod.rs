@@ -15,6 +15,7 @@ pub use rhythm::Rhythm;
 use crate::{Context, Error, TrackView};
 use ebur128::{EbuR128, Mode};
 use spectrum::Spectrum;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
@@ -47,6 +48,9 @@ pub(crate) struct Block {
     pub chroma: [f32; 12],
     pub tonality: f32,
     pub voice: f32,
+    pub vocal_rms: f32,
+    pub backing_rms: f32,
+    pub lyric: bool,
 }
 
 /// A reusable boundary analysis tied to the exact borrowed PCM it describes.
@@ -56,6 +60,7 @@ pub struct Analyzed<'a> {
     pub(crate) hop: usize,
     pub(crate) blocks: Vec<Block>,
     pub(crate) info: Summary,
+    pub(crate) vocals: Option<Cow<'a, [f32]>>,
 }
 
 impl Analyzed<'_> {
@@ -191,12 +196,16 @@ impl Analyzer {
             used_vocal_stem: input.vocals.is_some(),
             used_ai,
         };
+        let vocals = track.vocals.map(Cow::Borrowed);
+        #[cfg(feature = "ai")]
+        let vocals = vocals.or_else(|| prediction.and_then(|p| p.vocals).map(Cow::Owned));
         Ok(Some(Analyzed {
             track,
             side,
             hop,
             blocks,
             info,
+            vocals,
         }))
     }
 }

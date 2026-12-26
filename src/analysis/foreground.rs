@@ -11,11 +11,20 @@ pub(super) fn mark(
     let frames = track.frames();
     let mut clear = frames;
     if let Some(stem) = track.vocals {
-        for (block, voice) in blocks
+        let size = hop * track.format.channels();
+        for ((block, voice), mix) in blocks
             .iter_mut()
-            .zip(stem.chunks(hop * track.format.channels()))
+            .zip(stem.chunks(size))
+            .zip(track.samples.chunks(size))
         {
             let strength = mean_square(voice).sqrt();
+            block.vocal_rms = strength;
+            let backing = mix
+                .iter()
+                .zip(voice)
+                .map(|(x, v)| (x - v).powi(2))
+                .sum::<f32>();
+            block.backing_rms = (backing / mix.len() as f32).sqrt();
             block.voice = if strength <= floor {
                 0.0
             } else {
@@ -129,6 +138,7 @@ fn protect_cues(
     }
     for (b, v) in blocks.iter_mut().zip(coverage) {
         b.voice = b.voice.max(v);
+        b.lyric = v > 0.5;
     }
     Ok(used)
 }

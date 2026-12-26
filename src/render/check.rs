@@ -1,7 +1,7 @@
 use crate::{
     Error, Format, Strategy,
     analysis::mean_square,
-    plan::{Candidate, Pair},
+    plan::{Candidate, Layer, Pair},
 };
 use ebur128::{EbuR128, Mode};
 
@@ -93,10 +93,14 @@ pub(super) fn evaluate(pair: &Pair<'_>, plan: &Candidate, audio: &[f32]) -> f32 
         }
         prior = Some(energy);
         if let (Some(x), Some(y)) = (plan.time.a.position(frame), plan.time.b.position(frame)) {
-            let frame_a = pair.a.edge(plan.time.a.consumed - x - 1);
-            let frame_b = pair.b.edge(y);
+            let frame_a = pair.a.edge(plan.time.extent_a() - x - 1);
+            let frame_b = pair.b.edge(plan.time.trim_b + y);
             let quiet = frame_a.rms.min(frame_b.rms);
-            let loud = frame_a.rms.max(frame_b.rms);
+            let target_b = match &plan.layer {
+                Layer::Stems(layer) => frame_b.rms * layer.gain.max(1.0),
+                _ => frame_b.rms,
+            };
+            let loud = frame_a.rms.max(target_b);
             if quiet > 0.001 {
                 active += 1;
                 if energy < quiet * quiet * 0.12 {
@@ -114,7 +118,11 @@ pub(super) fn evaluate(pair: &Pair<'_>, plan: &Candidate, audio: &[f32]) -> f32 
     let original_click = (edge / ((rms_a + rms_b).sqrt() + 1e-4)).min(3.0);
     let seamless =
         edge < 0.002 && jump < 1.5 && pair.a.info.quiet_frames + pair.b.info.quiet_frames == 0;
-    let continuity = if seamless && plan.strategy != Strategy::BeatMatch {
+    let continuity = if seamless
+        && !matches!(
+            plan.strategy,
+            Strategy::BeatMatch | Strategy::StemBlend | Strategy::AutoMix
+        ) {
         0.43
     } else {
         0.0

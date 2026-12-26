@@ -66,7 +66,7 @@ impl<'a> Playback<'a> {
             1 => self.prepared.position(self.offset / channels),
             2 => SourcePosition {
                 a: None,
-                b: Some((self.prepared.timeline.b.consumed + self.offset / channels) as u64),
+                b: Some((self.prepared.timeline.resume_b() + self.offset / channels) as u64),
             },
             _ => SourcePosition::default(),
         }

@@ -16,7 +16,7 @@ pub(crate) struct Models {
 
 pub(super) struct Prediction {
     beats: Vec<Beat>,
-    vocals: Option<Vec<f32>>,
+    pub(super) vocals: Option<Vec<f32>>,
 }
 
 impl Prediction {

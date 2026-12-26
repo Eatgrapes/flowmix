@@ -1,7 +1,7 @@
 use super::{check, gain::smooth};
 use crate::{
     Error, Prepared, Reason, Strategy,
-    plan::{Candidate, Pair},
+    plan::{Candidate, Layer, Pair},
     playback::Timeline,
 };
 
@@ -77,7 +77,7 @@ pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, output: &mut [f32]) {
             }
         }
     }
-    if let Some(hit) = &plan.drum_hit {
+    if let Layer::Drum(hit) = &plan.layer {
         let drums = track.drums.expect("fill candidates require a drum stem");
         let source = &drums[hit.start * c..hit.end * c];
         for i in 0..n {

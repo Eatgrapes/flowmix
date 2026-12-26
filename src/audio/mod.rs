@@ -37,6 +37,11 @@ impl Format {
         ((u64::from(self.rate) * millis as u64 + 500) / 1000) as usize
     }
 
+    pub(crate) fn boundary_frames(self, duration: Duration) -> usize {
+        let duration = duration.min(Duration::from_secs(30));
+        (duration.as_nanos() * u128::from(self.rate) / 1_000_000_000) as usize
+    }
+
     pub(crate) fn frames(self, samples: usize) -> Result<usize, Error> {
         if !samples.is_multiple_of(self.channels) {
             return Err(Error::PartialFrame);
@@ -54,6 +59,9 @@ pub enum Mode {
     Continuous,
     /// Analyze the pair even if the album metadata is consecutive.
     Playlist,
+    /// Allow cuts within the last and first `window` of the two tracks.
+    /// Search is limited to the analyzed audio (at most 30 seconds per side).
+    AutoMix { window: Duration },
     /// Leave A at the playback cursor without waiting for its outro.
     Skip,
 }
@@ -87,7 +95,10 @@ impl Context {
     }
 
     pub(crate) fn limit(self, format: Format) -> usize {
-        let duration = self.max_duration.min(Duration::from_secs(30));
-        (duration.as_nanos() * u128::from(format.rate) / 1_000_000_000) as usize
+        let duration = match self.mode {
+            Mode::AutoMix { window } => self.max_duration.min(window),
+            _ => self.max_duration,
+        };
+        format.boundary_frames(duration)
     }
 }

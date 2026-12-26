@@ -89,21 +89,34 @@ impl Clock {
 pub(crate) struct Timeline {
     pub a: Clock,
     pub b: Clock,
+    pub trim_a: usize,
+    pub trim_b: usize,
 }
 
 impl Timeline {
-    pub fn consecutive(tail: usize, head: usize) -> Self {
+    pub fn new(a: Clock, b: Clock) -> Self {
         Self {
-            a: Clock::linear(0, tail),
-            b: Clock::linear(tail, head),
+            a,
+            b,
+            trim_a: 0,
+            trim_b: 0,
         }
     }
 
+    pub fn extent_a(&self) -> usize {
+        self.trim_a + self.a.consumed
+    }
+
+    pub fn resume_b(&self) -> usize {
+        self.trim_b + self.b.consumed
+    }
+
+    pub fn consecutive(tail: usize, head: usize) -> Self {
+        Self::new(Clock::linear(0, tail), Clock::linear(tail, head))
+    }
+
     pub fn overlap(frames: usize) -> Self {
-        Self {
-            a: Clock::linear(0, frames),
-            b: Clock::linear(0, frames),
-        }
+        Self::new(Clock::linear(0, frames), Clock::linear(0, frames))
     }
 
     pub fn frames(&self) -> usize {

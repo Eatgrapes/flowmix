@@ -1,12 +1,13 @@
 mod bridge;
 mod check;
 mod gain;
+mod stems;
 #[cfg(feature = "stretch")]
 mod stretch;
 
 use crate::{
     Context, Decision, Error, Prepared, Reason, Strategy, TrackView,
-    plan::{Candidate, Pair},
+    plan::{Candidate, Layer, Pair},
     playback::Timeline,
 };
 
@@ -32,9 +33,9 @@ impl Renderer {
             }
             evaluated += 1;
             let c = format.channels();
-            let cut = pair.a.track.frames() - plan.time.a.consumed;
+            let cut = pair.a.track.frames() - plan.time.extent_a();
             let before = &pair.a.track.samples[..cut * c];
-            let after = &pair.b.track.samples[plan.time.b.consumed * c..];
+            let after = &pair.b.track.samples[plan.time.resume_b() * c..];
             let Some(true_peak) = check::control_peak(format, before, &mut self.scratch, after)?
             else {
                 continue;
@@ -50,7 +51,7 @@ impl Renderer {
                     bass_swap: plan.bass_swap,
                 };
                 std::mem::swap(&mut winner.audio, &mut self.scratch);
-                winner.start_a = end - plan.time.a.consumed as u64;
+                winner.start_a = end - plan.time.extent_a() as u64;
                 winner.timeline = plan.time;
                 winner.decision = decision;
             }
@@ -71,6 +72,10 @@ impl Renderer {
         let format = a.format;
         let samples = plan.time.frames() * format.channels();
         self.scratch.resize(samples, 0.0);
+        if let Layer::Stems(blend) = &plan.layer {
+            stems::render(pair, plan, blend, &mut self.scratch);
+            return !context.expired();
+        }
         if matches!(
             plan.strategy,
             Strategy::ReverbTail | Strategy::PercussionFill
@@ -121,7 +126,7 @@ impl Renderer {
             strategy: Strategy::Skip,
             time: Timeline::overlap(n),
             fade: 0..n,
-            drum_hit: None,
+            layer: Layer::None,
             bass_swap: false,
             benefit: 0.0,
         };

@@ -18,6 +18,10 @@ pub enum Strategy {
     BeatMatch,
     /// Let a quiet tail ring out while the next track enters on the pulse.
     BeatHandoff,
+    /// Introduce the incoming backing or instrumental intro under the outgoing lead.
+    StemBlend,
+    /// Exchange backing and lead parts at selected phrase boundaries.
+    AutoMix,
     ReverbTail,
     PercussionFill,
     Skip,
@@ -36,6 +40,8 @@ pub enum Reason {
     SmoothEnvelope,
     AlignedPhrases,
     StableBeatGrid,
+    SeparatedLayers,
+    PhraseCut,
     DecayingTail,
     RhythmicGap,
     UserSkip,
@@ -104,7 +110,7 @@ impl Prepared {
     pub fn splice(&self) -> Splice {
         Splice {
             start_a: self.start_a,
-            resume_b: self.timeline.b.consumed as u64,
+            resume_b: self.timeline.resume_b() as u64,
             output_frames: self.timeline.frames(),
         }
     }
@@ -117,7 +123,11 @@ impl Prepared {
                 .a
                 .position(frame)
                 .map(|f| self.start_a + f as u64),
-            b: self.timeline.b.position(frame).map(|f| f as u64),
+            b: self
+                .timeline
+                .b
+                .position(frame)
+                .map(|f| (self.timeline.trim_b + f) as u64),
         }
     }
 

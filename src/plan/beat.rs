@@ -142,10 +142,7 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
                     beats: std::mem::take(beats),
                 }),
             };
-            Timeline {
-                a: clock(&mut ba),
-                b: clock(&mut bb),
-            }
+            Timeline::new(clock(&mut ba), clock(&mut bb))
         };
         let Some(mut candidate) = pair.overlap(Strategy::BeatMatch, timeline) else {
             continue;
@@ -231,7 +228,7 @@ pub(super) fn handoff(pair: &Pair<'_>, room: usize) -> Option<Candidate> {
             strategy,
             time,
             fade: 0..len,
-            drum_hit: None,
+            layer: super::Layer::None,
             bass_swap: false,
             benefit: benefit + 0.39 * confidence,
         });

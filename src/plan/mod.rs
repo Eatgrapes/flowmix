@@ -1,14 +1,21 @@
 mod beat;
 mod score;
+pub(crate) mod stems;
 
-use crate::{Analyzed, Context, Reason, Strategy, playback::Timeline};
+use crate::{Analyzed, Context, Mode, Reason, Strategy, playback::Timeline};
 use std::ops::Range;
+
+pub(crate) enum Layer {
+    None,
+    Drum(Range<usize>),
+    Stems(stems::Blend),
+}
 
 pub(crate) struct Candidate {
     pub strategy: Strategy,
     pub time: Timeline,
     pub fade: Range<usize>,
-    pub drum_hit: Option<Range<usize>>,
+    pub layer: Layer,
     pub bass_swap: bool,
     pub benefit: f32,
 }
@@ -21,6 +28,8 @@ impl Candidate {
             Strategy::Crossfade => Reason::SmoothEnvelope,
             Strategy::Phrase => Reason::AlignedPhrases,
             Strategy::BeatMatch | Strategy::BeatHandoff => Reason::StableBeatGrid,
+            Strategy::StemBlend => Reason::SeparatedLayers,
+            Strategy::AutoMix => Reason::PhraseCut,
             Strategy::ReverbTail => Reason::DecayingTail,
             Strategy::PercussionFill => Reason::RhythmicGap,
             Strategy::Skip => Reason::UserSkip,
@@ -33,6 +42,7 @@ pub(crate) struct Pair<'a> {
     pub b: &'a Analyzed<'a>,
     pub available_a: usize,
     pub limit: usize,
+    pub window: usize,
 }
 
 impl<'a> Pair<'a> {
@@ -43,6 +53,10 @@ impl<'a> Pair<'a> {
             b,
             available_a,
             limit: context.limit(a.track.format),
+            window: match context.mode {
+                Mode::AutoMix { window } => a.track.format.boundary_frames(window),
+                _ => 0,
+            },
         }
     }
 
@@ -103,7 +117,7 @@ impl<'a> Pair<'a> {
             strategy,
             time,
             fade,
-            drum_hit: None,
+            layer: Layer::None,
             bass_swap,
             benefit,
         })
@@ -120,6 +134,9 @@ impl<'a> Pair<'a> {
             return result;
         }
         let quiet = self.a.info.quiet_frames + self.b.info.quiet_frames;
+        if let Some(blend) = stems::plan(self) {
+            result.push(blend);
+        }
         if let Some(aligned) = beat::aligned(self).or_else(|| beat::handoff(self, room)) {
             result.push(aligned);
         }
@@ -230,7 +247,7 @@ impl<'a> Pair<'a> {
             strategy: bridge,
             time,
             fade: tail..tail + head,
-            drum_hit,
+            layer: drum_hit.map_or(Layer::None, Layer::Drum),
             bass_swap: false,
             benefit,
         })

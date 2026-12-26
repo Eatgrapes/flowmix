@@ -87,7 +87,9 @@ fn direct(a: TrackView<'_>, b: TrackView<'_>, context: Context) -> Result<Option
     }
     let reason = match context.mode {
         Mode::Continuous => Reason::ContinuousRecording,
-        Mode::Auto if a.album.zip(b.album).is_some_and(|(x, y)| x.followed_by(y)) => {
+        Mode::Auto | Mode::AutoMix { .. }
+            if a.album.zip(b.album).is_some_and(|(x, y)| x.followed_by(y)) =>
+        {
             Reason::ConsecutiveAlbum
         }
         Mode::Skip => {
