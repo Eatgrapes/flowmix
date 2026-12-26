@@ -8,30 +8,29 @@ use rten::ValueView;
 use rten_tensor::Layout;
 use std::{borrow::Cow, collections::HashMap, path::Path};
 
+const CHUNK: usize = 1500;
+const BORDER: usize = 6;
+const BINS: usize = 128;
+const TAIL: usize = 384;
+
 struct WindowModel {
     graph: rten::Model,
     attention: Option<attention::Attention>,
-    boundary: bool,
+    short_suffix: bool,
     context: crate::Context,
 }
 
 impl Model for WindowModel {
     fn run(&mut self, inputs: &[(&str, &Tensor)]) -> anyhow::Result<HashMap<String, Tensor>> {
-        const CHUNK: usize = 1500;
-        const BORDER: usize = 6;
-        const BINS: usize = 128;
-        const TAIL: usize = 384;
-        // Beat This! keeps the first 1488 frames. For a 30 s boundary the
-        // right-aligned pass contributes at most 13 more. Keep its local
-        // context, leaving the left-padded main pass and long tracks intact.
         let [(name, input)] = inputs else {
             anyhow::bail!("expected one Beat This! input");
         };
         ensure!(!self.context.expired(), "beat analysis deadline reached");
-        let suffix = self.boundary
+        // Beat This! 1.1 runs the right-aligned pass first. Its first mel
+        // frames can be genuine silence, indistinguishable from left padding.
+        let suffix = std::mem::take(&mut self.short_suffix)
             && self.attention.is_some()
             && input.shape == [1, CHUNK, BINS]
-            && input.data[..BORDER * BINS].iter().any(|&x| x != 0.0)
             && input.data[(CHUNK - BORDER) * BINS..]
                 .iter()
                 .all(|&x| x == 0.0);
@@ -65,8 +64,14 @@ impl Model for WindowModel {
                 .context("expected float32 model output")?;
             let mut shape = value.shape().to_vec();
             let mut data = value.into_data();
+            if *name == "spectrogram" {
+                let frames = if suffix { TAIL } else { input.shape[1] };
+                ensure!(
+                    data.len() == frames && data.iter().all(|x| x.is_finite()),
+                    "expected one finite {key} logit per frame"
+                );
+            }
             if suffix {
-                ensure!(data.len() == TAIL, "unexpected beat output shape");
                 data.resize(CHUNK, -1000.0);
                 data.rotate_right(CHUNK - TAIL);
                 shape = vec![1, CHUNK];
@@ -92,13 +97,13 @@ impl NeuralBeats {
             WindowModel {
                 graph: rten::Model::load_file(mel).context("loading Beat This! mel model")?,
                 attention: None,
-                boundary: false,
+                short_suffix: false,
                 context: crate::Context::default(),
             },
             WindowModel {
                 attention: attention::Attention::find(&graph),
                 graph,
-                boundary: false,
+                short_suffix: false,
                 context: crate::Context::default(),
             },
         );
@@ -135,8 +140,12 @@ impl NeuralBeats {
         context: crate::Context,
     ) -> Result<Vec<Beat>, Error> {
         let rate = track.format.sample_rate();
-        model.beat_model_mut().boundary = mono.len() <= track.format.ms(30_000);
-        model.beat_model_mut().context = context;
+        // Only a 30 s edge needs a second pass for at most 13 ticks. Leave
+        // two input samples for the resampler at the single-pass threshold.
+        let single = track.format.ms((CHUNK - 2 * BORDER) * 20);
+        let predictor = model.beat_model_mut();
+        predictor.short_suffix = mono.len() > single + 2 && mono.len() <= track.format.ms(30_000);
+        predictor.context = context;
         let result = model
             .analyze_audio(mono, rate)
             .context("extracting beats and downbeats")?;
