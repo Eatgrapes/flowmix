@@ -7,6 +7,11 @@ use std::{
 };
 
 pub const RATE: u32 = 44_100;
+const PCM: &str = if cfg!(target_endian = "little") {
+    "f32le"
+} else {
+    "f32be"
+};
 const FRAME_BYTES: usize = 2 * size_of::<f32>();
 
 fn ffmpeg() -> Command {
@@ -33,7 +38,7 @@ pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
         "-ac",
         "2",
         "-f",
-        "f32le",
+        PCM,
         "pipe:1",
     ]);
     let mut child = cmd
@@ -42,7 +47,8 @@ pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
         .context("starting FFmpeg decoder")?;
     let mut pipe = child.stdout.take().unwrap();
     // Decode through EOF so VBR seeking and duration estimates cannot move the tail.
-    let mut bytes = vec![0; seconds * RATE as usize * FRAME_BYTES];
+    let mut samples = vec![0.0f32; seconds * RATE as usize * 2];
+    let bytes = bytemuck::cast_slice_mut(&mut samples);
     let mut cursor = 0;
     let mut full = false;
     loop {
@@ -61,30 +67,24 @@ pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
         "Failed to decode {}",
         path.display()
     );
-    if full {
-        bytes.rotate_left(cursor);
-    } else {
-        bytes.truncate(cursor);
-    }
     ensure!(
-        !bytes.is_empty() && bytes.len().is_multiple_of(FRAME_BYTES),
+        (full || cursor > 0) && cursor.is_multiple_of(FRAME_BYTES),
         "Invalid PCM from {}",
         path.display()
     );
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect())
+    if full {
+        bytes.rotate_left(cursor);
+    } else {
+        samples.truncate(cursor / size_of::<f32>());
+    }
+    Ok(samples)
 }
 
 pub fn write(mut playback: Playback<'_>, path: &Path) -> Result<()> {
     let mut child = ffmpeg()
         .args([
             "-f",
-            "f32le",
+            PCM,
             "-ar",
             &RATE.to_string(),
             "-ac",
@@ -102,15 +102,10 @@ pub fn write(mut playback: Playback<'_>, path: &Path) -> Result<()> {
         .context("starting FFmpeg encoder")?;
     let mut pipe = child.stdin.take().unwrap();
     let mut samples = [0.0; 4096];
-    let mut bytes = [0; 4096 * size_of::<f32>()];
     let result = (|| -> Result<()> {
         while !playback.is_finished() {
             let frames = playback.read(&mut samples)?;
-            let out = &mut bytes[..frames * FRAME_BYTES];
-            for (dest, sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(&samples) {
-                *dest = sample.to_le_bytes();
-            }
-            pipe.write_all(out)?;
+            pipe.write_all(bytemuck::cast_slice(&samples[..frames * 2]))?;
         }
         Ok(())
     })();
