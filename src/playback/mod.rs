@@ -11,6 +11,8 @@ use crate::{Error, Format, TrackView};
 #[non_exhaustive]
 pub enum Strategy {
     Gapless,
+    /// Smooth a discontinuity without overlapping or removing source frames.
+    Declick,
     Crossfade,
     Phrase,
     BeatMatch,
@@ -28,6 +30,7 @@ pub enum Reason {
     NoRoom,
     Deadline,
     OriginalPreferred,
+    Discontinuity,
     SmoothEnvelope,
     AlignedPhrases,
     StableBeatGrid,

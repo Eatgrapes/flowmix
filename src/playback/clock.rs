@@ -92,6 +92,13 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    pub fn consecutive(tail: usize, head: usize) -> Self {
+        Self {
+            a: Clock::linear(0, tail),
+            b: Clock::linear(tail, head),
+        }
+    }
+
     pub fn overlap(frames: usize) -> Self {
         Self {
             a: Clock::linear(0, frames),

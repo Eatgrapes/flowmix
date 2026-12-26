@@ -55,6 +55,9 @@ impl Renderer {
                 winner.decision = decision;
             }
         }
+        if winner.audio.is_empty() && !context.expired() {
+            bridge::declick(&pair, &mut winner)?;
+        }
         if context.expired() {
             winner = Prepared::direct(format, end, Reason::Deadline);
         }

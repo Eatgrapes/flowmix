@@ -1,10 +1,7 @@
 mod beat;
 mod score;
 
-use crate::{
-    Analyzed, Context, Reason, Strategy,
-    playback::{Clock, Timeline},
-};
+use crate::{Analyzed, Context, Reason, Strategy, playback::Timeline};
 use std::ops::Range;
 
 pub(crate) struct Candidate {
@@ -20,6 +17,7 @@ impl Candidate {
     pub fn reason(&self) -> Reason {
         match self.strategy {
             Strategy::Gapless => Reason::OriginalPreferred,
+            Strategy::Declick => Reason::Discontinuity,
             Strategy::Crossfade => Reason::SmoothEnvelope,
             Strategy::Phrase => Reason::AlignedPhrases,
             Strategy::BeatMatch => Reason::StableBeatGrid,
@@ -213,10 +211,7 @@ impl<'a> Pair<'a> {
         if head < f.ms(100) {
             return None;
         }
-        let time = Timeline {
-            a: Clock::linear(0, tail),
-            b: Clock::linear(tail, head),
-        };
+        let time = Timeline::consecutive(tail, head);
         Some(Candidate {
             strategy: bridge,
             time,

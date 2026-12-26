@@ -1,5 +1,56 @@
-use super::gain::smooth;
-use crate::plan::{Candidate, Pair};
+use super::{check, gain::smooth};
+use crate::{
+    Error, Prepared, Reason, Strategy,
+    plan::{Candidate, Pair},
+    playback::Timeline,
+};
+
+/// Keep the original time line when there is no room between two voices.
+pub(super) fn declick(pair: &Pair<'_>, join: &mut Prepared) -> Result<(), Error> {
+    let f = join.format;
+    let c = f.channels();
+    let n = f.ms(1);
+    let a = pair.a.track.samples;
+    let b = pair.b.track.samples;
+    let (before, left) = a.split_at(a.len() - n * c);
+    let (right, after) = b.split_at(n * c);
+    let mut correction = [0.0; 2];
+    for ch in 0..c {
+        let jump = right[ch] - left[(n - 1) * c + ch];
+        let energy = |x: &[f32]| {
+            (1..n)
+                .map(|i| (x[i * c + ch] - x[(i - 1) * c + ch]).powi(2))
+                .sum::<f32>()
+        };
+        let slope = ((energy(left) + energy(right)) / (2 * (n - 1)) as f32).sqrt();
+        if jump.abs() > (5.0 * slope).max(0.04) {
+            correction[ch] = 0.5 * jump;
+        }
+    }
+    if correction == [0.0; 2] {
+        return Ok(());
+    }
+    let mut audio = [left, right].concat();
+    for i in 0..n {
+        let weight = smooth(i as f32 / (n - 1) as f32);
+        for ch in 0..c {
+            let delta = correction[ch] * weight;
+            audio[i * c + ch] += delta;
+            audio[(2 * n - 1 - i) * c + ch] -= delta;
+        }
+    }
+    if let Some(peak) = check::control_peak(f, before, &mut audio, after)? {
+        join.start_a -= n as u64;
+        join.timeline = Timeline::consecutive(n, n);
+        join.audio = audio;
+        join.decision.strategy = Strategy::Declick;
+        if join.decision.reason == Reason::OriginalPreferred {
+            join.decision.reason = Reason::Discontinuity;
+        }
+        join.decision.true_peak = Some(peak);
+    }
+    Ok(())
+}
 
 pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, output: &mut [f32]) {
     let track = pair.a.track;
