@@ -1,41 +1,49 @@
 use crate::{Format, plan::Candidate};
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::{
+    f32::consts::{FRAC_PI_2, TAU},
+    ops::Range,
+};
 
 pub(super) fn smooth(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct Stats {
-    a: f32,
-    b: f32,
-    ab: f32,
+    range: Range<usize>,
+    a: f64,
+    b: f64,
+    ab: f64,
 }
 
 impl Stats {
-    fn measure(left: &[f32], right: &[f32]) -> Self {
-        let mut s = Self::default();
-        for (&a, &b) in left.iter().zip(right) {
-            s.a += a * a;
-            s.b += b * b;
-            s.ab += a * b;
+    fn slide(&mut self, left: &[f32], right: &[f32], next: Range<usize>) {
+        let leaving = self.range.start..next.start.min(self.range.end);
+        let entering = next.start.max(self.range.end)..next.end;
+        for (range, sign) in [(leaving, -1.0), (entering, 1.0)] {
+            let (mut aa, mut bb, mut ab) = (0.0, 0.0, 0.0);
+            for (&a, &b) in left[range.clone()].iter().zip(&right[range]) {
+                let (a, b) = (f64::from(a), f64::from(b));
+                aa += a * a;
+                bb += b * b;
+                ab += a * b;
+            }
+            self.a += sign * aa;
+            self.b += sign * bb;
+            self.ab += sign * ab;
         }
-        let norm = 1.0 / left.len().max(1) as f32;
-        Self {
-            a: s.a * norm,
-            b: s.b * norm,
-            ab: s.ab * norm,
-        }
+        self.range = next;
     }
 
-    fn correction(self, a: f32, b: f32) -> f32 {
+    fn correction(&self, a: f32, b: f32) -> f32 {
+        let (a, b) = (f64::from(a), f64::from(b));
         let power = a * a * self.a + b * b * self.b;
-        if power < 1e-8 {
+        if power <= 1e-8 * self.range.len() as f64 {
             return 1.0;
         }
         // Never boost a phase null. It is safer to reject a cancelled mix.
-        (power / (power + 2.0 * a * b * self.ab.max(0.0))).sqrt()
+        (power / (power + 2.0 * a * b * self.ab.max(0.0))).sqrt() as f32
     }
 }
 
@@ -77,7 +85,7 @@ impl Envelope {
         }
     }
 
-    fn gains(&self, frame: usize, stats: Stats) -> [f32; 4] {
+    fn gains(&self, frame: usize, stats: &Stats) -> [f32; 4] {
         let t = frame.saturating_sub(self.from) as f32 / self.width as f32;
         if t <= 0.0 {
             return [1.0, 0.0, 0.0, 0.0];
@@ -116,6 +124,7 @@ pub(super) fn mix(
     let radius = format.ms(45);
     let step = format.ms(10).min(envelope.width / 4).max(1);
     let mut gains = [1.0, 0.0, 0.0, 0.0];
+    let mut stats = Stats::default();
     let mut begin = 0;
     while begin + 1 < frames {
         let mut end = (begin + step).min(frames - 1);
@@ -124,13 +133,12 @@ pub(super) fn mix(
                 end = end.min(boundary);
             }
         }
-        let range = end.saturating_sub(radius) * channels..(end + radius).min(frames) * channels;
-        let stats = if begin < plan.fade.end && end > plan.fade.start {
-            Stats::measure(&a[range.clone()], &b[range])
-        } else {
-            Stats::default()
-        };
-        let next = envelope.gains(end, stats);
+        if end > plan.fade.start && end < plan.fade.end - 1 {
+            let range =
+                end.saturating_sub(radius) * channels..(end + radius).min(frames) * channels;
+            stats.slide(a, b, range);
+        }
+        let next = envelope.gains(end, &stats);
         let step_gain: [f32; 4] =
             std::array::from_fn(|j| (next[j] - gains[j]) / (end - begin) as f32);
         for i in begin..end {

@@ -27,10 +27,9 @@ impl Renderer {
         let mut best = 0.095;
         let mut evaluated = 0;
         for plan in pair.candidates() {
-            if context.expired() {
+            if context.expired() || !self.render(&pair, &plan, context) {
                 break;
             }
-            self.render(&pair, &plan);
             evaluated += 1;
             let c = format.channels();
             let cut = pair.a.track.frames() - plan.time.a.consumed;
@@ -63,7 +62,7 @@ impl Renderer {
         Ok(winner)
     }
 
-    fn render(&mut self, pair: &Pair<'_>, plan: &Candidate) {
+    fn render(&mut self, pair: &Pair<'_>, plan: &Candidate, context: Context) -> bool {
         let a = pair.a.track;
         let b = pair.b.track;
         let format = a.format;
@@ -74,13 +73,16 @@ impl Renderer {
             Strategy::ReverbTail | Strategy::PercussionFill
         ) {
             bridge::render(pair, plan, &mut self.scratch);
-            return;
+            return !context.expired();
         }
         let level = pair.a.info.short_term - pair.b.info.short_term;
         #[cfg(feature = "stretch")]
         if plan.time.a.warp.is_some() {
-            stretch::warp(a, &plan.time.a, false, &mut self.left);
-            stretch::warp(b, &plan.time.b, true, &mut self.right);
+            if !stretch::warp(a, &plan.time.a, false, &mut self.left, context)
+                || !stretch::warp(b, &plan.time.b, true, &mut self.right, context)
+            {
+                return false;
+            }
             gain::mix(
                 &self.left,
                 &self.right,
@@ -89,11 +91,12 @@ impl Renderer {
                 plan,
                 level,
             );
-            return;
+            return !context.expired();
         }
         let left = &a.samples[a.samples.len() - samples..];
         let right = &b.samples[..samples];
         gain::mix(left, right, &mut self.scratch, format, plan, level);
+        !context.expired()
     }
 
     pub fn skip(a: TrackView<'_>, b: TrackView<'_>, context: Context) -> Result<Prepared, Error> {
