@@ -23,7 +23,7 @@ pub enum Boundary {
 }
 
 /// Lightweight descriptors for one boundary; loudness is in LUFS.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Summary {
     pub rhythm: Option<Rhythm>,
     pub momentary: f32,
@@ -146,6 +146,17 @@ impl Analyzer {
         #[cfg(feature = "ai")]
         let mut prediction = None;
         if max_rms > 1e-6 {
+            let mono = downmix(track, &mut self.mono);
+            #[cfg(feature = "ai")]
+            if frames >= format.ms(1000) {
+                prediction = self.inference.predict(track, mono, side, context)?;
+                if context.expired() {
+                    return Ok(None);
+                }
+                if let Some(cached) = prediction.as_ref().and_then(|p| p.recall(track, side)) {
+                    return Ok(Some(cached));
+                }
+            }
             let spectrum = self
                 .spectrum
                 .take()
@@ -153,17 +164,12 @@ impl Analyzer {
                 .unwrap_or_else(|| Spectrum::new(format));
             let spectrum = self.spectrum.insert(spectrum);
             spectrum.reset();
-            let mono = downmix(track, &mut self.mono);
             for (i, block) in blocks.iter_mut().enumerate() {
                 if i % 64 == 0 && context.expired() {
                     return Ok(None);
                 }
                 spectrum.measure(mono, (i * hop + hop / 2).min(frames), block);
                 block.onset = block.onset.max(block.flux * 0.78);
-            }
-            #[cfg(feature = "ai")]
-            if frames >= format.ms(1000) {
-                prediction = self.inference.predict(track, mono, side, context)?;
             }
         }
         let floor = (max_rms * 0.005).clamp(0.00001, 0.0006);
@@ -181,7 +187,7 @@ impl Analyzer {
         }
         #[cfg(feature = "ai")]
         let (input, used_ai) = (
-            prediction.map_or(track, |p| p.attach(track)),
+            prediction.as_ref().map_or(track, |p| p.attach(track)),
             prediction.is_some(),
         );
         #[cfg(not(feature = "ai"))]
@@ -203,15 +209,20 @@ impl Analyzer {
             used_vocal_stem: input.vocals.is_some(),
             used_ai,
         };
-        Ok(Some(Analyzed {
+        let analyzed = Analyzed {
             track,
             side,
             hop,
             blocks,
             info,
             #[cfg(feature = "ai")]
-            predicted_vocals: prediction.and_then(|p| p.vocals.clone()),
-        }))
+            predicted_vocals: prediction.as_ref().and_then(|p| p.vocals.clone()),
+        };
+        #[cfg(feature = "ai")]
+        if let Some(prediction) = prediction {
+            prediction.remember(&analyzed);
+        }
+        Ok(Some(analyzed))
     }
 }
 

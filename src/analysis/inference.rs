@@ -1,4 +1,4 @@
-use super::Boundary;
+use super::{Analyzed, Block, Boundary, Summary};
 use crate::{Beat, Context, Error, Format, NeuralBeats, TrackView, VocalSeparator};
 use std::{env, path::Path, sync::Arc};
 
@@ -21,9 +21,36 @@ pub(super) struct Prediction {
     key: (Format, u64, usize, u128),
     beats: Option<Vec<Beat>>,
     pub(super) vocals: Option<Arc<[f32]>>,
+    descriptors: Option<(Vec<Block>, Summary)>,
 }
 
 impl Prediction {
+    fn plain(track: TrackView<'_>) -> bool {
+        #[cfg(feature = "lyrics")]
+        if !track.lyrics.is_empty() {
+            return false;
+        }
+        track.beats.is_empty() && track.vocals.is_none() && track.drums.is_none()
+    }
+
+    pub(super) fn recall<'a>(&self, track: TrackView<'a>, side: Boundary) -> Option<Analyzed<'a>> {
+        let (blocks, info) = self.descriptors.as_ref()?;
+        Self::plain(track).then(|| Analyzed {
+            track,
+            side,
+            hop: track.format.ms(10),
+            blocks: blocks.clone(),
+            info: info.clone(),
+            predicted_vocals: self.vocals.clone(),
+        })
+    }
+
+    pub(super) fn remember(&mut self, analyzed: &Analyzed<'_>) {
+        if Self::plain(analyzed.track) {
+            self.descriptors = Some((analyzed.blocks.clone(), analyzed.info.clone()));
+        }
+    }
+
     pub fn attach<'a>(&'a self, track: TrackView<'a>) -> TrackView<'a> {
         TrackView {
             beats: if track.beats.is_empty() {
@@ -59,7 +86,7 @@ impl Inference {
         mono: &[f32],
         side: Boundary,
         context: Context,
-    ) -> Result<Option<&Prediction>, Error> {
+    ) -> Result<Option<&mut Prediction>, Error> {
         if context.expired() || (!track.beats.is_empty() && track.vocals.is_some()) {
             return Ok(None);
         }
@@ -87,11 +114,16 @@ impl Inference {
                 key,
                 beats: None,
                 vocals: None,
+                descriptors: None,
             });
         }
         let prediction = slot.as_mut().unwrap();
         if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
-            prediction.beats = Some(models.beats.detect_mono(track, mono)?);
+            let beats = models.beats.detect_mono(track, mono, context);
+            if context.expired() {
+                return Ok(None);
+            }
+            prediction.beats = Some(beats?);
         }
         if track.vocals.is_none() && prediction.vocals.is_none() && !context.expired() {
             prediction.vocals = models.separator.separate(track, context)?.map(Into::into);

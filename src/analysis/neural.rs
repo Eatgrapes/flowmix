@@ -12,6 +12,7 @@ struct WindowModel {
     graph: rten::Model,
     attention: Option<attention::Attention>,
     boundary: bool,
+    context: crate::Context,
 }
 
 impl Model for WindowModel {
@@ -26,6 +27,7 @@ impl Model for WindowModel {
         let [(name, input)] = inputs else {
             anyhow::bail!("expected one Beat This! input");
         };
+        ensure!(!self.context.expired(), "beat analysis deadline reached");
         let suffix = self.boundary
             && input.shape == [1, CHUNK, BINS]
             && input.data[..BORDER * BINS].iter().any(|&x| x != 0.0)
@@ -42,7 +44,7 @@ impl Model for WindowModel {
             && input.shape[1] > 512
             && !suffix
         {
-            plan.run(&self.graph, id, view)?
+            plan.run(&self.graph, id, view, self.context)?
         } else {
             self.graph.run(
                 vec![(id, view.into())],
@@ -90,11 +92,13 @@ impl NeuralBeats {
                 graph: rten::Model::load_file(mel).context("loading Beat This! mel model")?,
                 attention: None,
                 boundary: false,
+                context: crate::Context::default(),
             },
             WindowModel {
                 attention: attention::Attention::find(&graph),
                 graph,
                 boundary: false,
+                context: crate::Context::default(),
             },
         );
         Ok(Self {
@@ -110,7 +114,7 @@ impl NeuralBeats {
             return Ok(Vec::new());
         }
         let mono = downmix(track, &mut self.mono);
-        Self::infer(&mut self.model, track, mono)
+        Self::infer(&mut self.model, track, mono, crate::Context::default())
     }
 
     #[cfg(feature = "ai")]
@@ -118,17 +122,20 @@ impl NeuralBeats {
         &mut self,
         track: TrackView<'_>,
         mono: &[f32],
+        context: crate::Context,
     ) -> Result<Vec<Beat>, Error> {
-        Self::infer(&mut self.model, track, mono)
+        Self::infer(&mut self.model, track, mono, context)
     }
 
     fn infer(
         model: &mut BeatThis<WindowModel>,
         track: TrackView<'_>,
         mono: &[f32],
+        context: crate::Context,
     ) -> Result<Vec<Beat>, Error> {
         let rate = track.format.sample_rate();
         model.beat_model_mut().boundary = mono.len() <= track.format.ms(30_000);
+        model.beat_model_mut().context = context;
         let result = model
             .analyze_audio(mono, rate)
             .context("extracting beats and downbeats")?;
@@ -155,25 +162,30 @@ impl NeuralBeats {
 fn refine_grid(grid: &mut Vec<Beat>, track: TrackView<'_>) {
     // Keep the model output intact until the whole grid supports the change.
     let mut beats = Cow::Borrowed(&*grid);
-    let mut i = 3;
-    while i + 3 < beats.len() {
-        let around = &beats[i - 3..=i + 3];
-        let gap = |j: usize| (around[j + 1].frame - around[j].frame) as f64;
-        let neighbors = [gap(0), gap(1), gap(4), gap(5)];
-        let period = neighbors.iter().sum::<f64>() / 4.0;
-        if !around[3].downbeat
-            && neighbors.iter().all(|d| (d - period).abs() < period * 0.10)
-            && (gap(2) + gap(3) - period).abs() < period * 0.12
-            && gap(2).max(gap(3)) < period * 0.65
-        {
-            beats.to_mut().remove(i);
+    let mut i = 1;
+    while i + 1 < beats.len() {
+        let left = beats[i].frame - beats[i - 1].frame;
+        let right = beats[i + 1].frame - beats[i].frame;
+        let merged = (left + right) as f64;
+        if !beats[i].downbeat && (left.max(right) as f64) < merged * 0.68 {
+            // Near the start or end the supporting intervals can all be on
+            // one side. Never remove a downbeat or infer a missing attack.
+            let support = beats[i.saturating_sub(4)..i]
+                .windows(2)
+                .chain(beats[i + 1..(i + 5).min(beats.len())].windows(2))
+                .filter(|p| ((p[1].frame - p[0].frame) as f64 - merged).abs() < merged * 0.12)
+                .count();
+            if support >= 3 {
+                beats.to_mut().remove(i);
+                continue;
+            }
         }
         i += 1;
     }
 
     // Beat This! reports 20 ms ticks. Fit phase and tempo together, but keep
     // the original timing when deviations exceed the model's timing jitter.
-    if beats.len() < 12 {
+    if beats.len() < 8 || (beats.len() < 12 && beats.iter().filter(|b| b.downbeat).count() < 3) {
         return;
     }
     let n = beats.len() as f64;

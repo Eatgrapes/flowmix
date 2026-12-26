@@ -49,16 +49,18 @@ impl Attention {
         model: &Model,
         id: NodeId,
         input: ValueView<'_>,
+        context: crate::Context,
     ) -> anyhow::Result<Vec<Value>> {
         let mut inputs = vec![(id, input.into())];
         for layer in &self.layers {
+            ensure!(!context.expired(), "beat analysis deadline reached");
             let [q, k, v] = layer.qkv;
             let [query, key, value, residual, norm, positions] = model.run_n(
                 inputs,
                 [q, k, v, layer.residual, layer.norm, self.positions],
                 options(),
             )?;
-            let attended = layer.attend(model, [query, key, value])?;
+            let attended = layer.attend(model, [query, key, value], context)?;
             inputs = vec![
                 (layer.output, attended.into()),
                 (layer.residual, residual.into()),
@@ -71,7 +73,12 @@ impl Attention {
 }
 
 impl Layer {
-    fn attend(&self, model: &Model, values: [Value; 3]) -> anyhow::Result<Tensor<f32>> {
+    fn attend(
+        &self,
+        model: &Model,
+        values: [Value; 3],
+        context: crate::Context,
+    ) -> anyhow::Result<Tensor<f32>> {
         // Temporal attention is independent across frequency bands. Keep
         // every time step but materialize only a few bands' score matrices.
         let tensors = values
@@ -94,6 +101,7 @@ impl Layer {
         let width = bands.div_ceil(8).max(1);
         let mut joined = Vec::with_capacity(tensors[0].len());
         for start in (0..bands).step_by(width) {
+            ensure!(!context.expired(), "beat analysis deadline reached");
             let end = (start + width).min(bands);
             let inputs = self
                 .qkv
