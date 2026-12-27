@@ -63,7 +63,9 @@ pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, blend: &Blend, output: &
             };
             let accent = envelope * attack_strength * (1.0 - bass);
             music_a += (1.0 - music_a) * accent;
-            music_b *= 1.0 - 0.25 * accent;
+            if !blend.matching_attack {
+                music_b *= 1.0 - 0.25 * accent;
+            }
         }
         let mut voice_b = music_b;
         let mut dry_b = 0.0;
@@ -86,6 +88,7 @@ pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, blend: &Blend, output: &
                 attack,
                 instrumental,
             } => {
+                voice_a *= 1.0 - 0.55 * smooth((t - (handover - beat)) / beat.max(1.0));
                 music_a *= 1.0 - smooth((t - handover + 0.25 * beat) / (0.75 * beat));
                 voice_a *= 1.0 - smooth(0.5 + (t - release as f32) / (2.0 * cross));
                 music_b += (1.0 - music_b) * bass;

@@ -31,7 +31,10 @@
 //! Keep the prepared audio alive until the callback has finished reading it.
 //!
 //! With stable, compatible beats and separated vocals, the planner can introduce
-//! an instrumental layer before the next lead enters. By default both tracks
+//! an instrumental layer before the next lead enters. The lower-memory
+//! `Engine::with_models_low_memory` estimates accompaniment from `vocals.onnx`.
+//! `Engine::with_models` and `VocalSeparator::load` use both Spleeter stems for
+//! higher separation accuracy. By default both tracks
 //! keep their full timeline. Opt into early exits and intro skips with
 //! `Mode::AutoMix { window: std::time::Duration::from_secs(30) }`.
 //! The search window bounds each source independently. [`Context::max_duration`]
@@ -55,11 +58,13 @@
 //!
 //! # Cargo features
 //!
-//! - `ai` (default) enables Beat This! and Spleeter. On first use, the default
+//! - `ai` (default) enables Beat This! and the Spleeter vocal model. On first use, the default
 //!   engine checks `FLOWMIX_MODEL_DIR`, then `./models` in the working directory.
 //!   Without a configured directory or detected weights it uses signal analysis.
 //!   Invalid or incomplete configured models return an error. To require models,
-//!   use `Engine::with_models(dir)`. To skip discovery use `Engine::dsp()`.
+//!   use `Engine::with_models(dir)` for both Spleeter stems or
+//!   `Engine::with_models_low_memory(dir)` to estimate accompaniment from the
+//!   mix. To skip discovery use `Engine::dsp()`.
 //!   Caller-supplied beats and vocals take precedence. Inference runs on the
 //!   preparation worker, so pre-analyze both edges before a playback deadline.
 //! - `stretch` (default) enables pitch-preserving tempo alignment. Without it,
@@ -75,8 +80,9 @@
 //!
 //! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3 b.flac
 //! mix.wav --compare` writes AI, DSP and untouched-timeline previews. Put
-//! `mel_spectrogram.onnx`, `beat_this_small.onnx`, `vocals.onnx` and
-//! `accompaniment.onnx` in `models/` or set `FLOWMIX_MODEL_DIR`. Add
+//! `mel_spectrogram.onnx`, `beat_this_small.onnx` and `vocals.onnx` in
+//! `models/` or set `FLOWMIX_MODEL_DIR`. For higher-accuracy standalone
+//! separation, `VocalSeparator::load` also takes `accompaniment.onnx`. Add
 //! `--automix 30` to search the last and first 30 seconds for a phrase cut.
 //! Use `--dsp` instead of `--compare` to run without weights.
 

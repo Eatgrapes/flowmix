@@ -12,11 +12,21 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Require both local AI models. Load once and reuse the engine on a worker.
+    /// Require local Beat This! and both Spleeter stem weights. Load once and reuse.
     #[cfg(feature = "ai")]
     pub fn with_models(directory: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let mut engine = Self::default();
         engine.analyzer.inference = crate::analysis::Inference::load(directory.as_ref())?;
+        Ok(engine)
+    }
+
+    /// Require local Beat This! and Spleeter vocal weights. Load once and reuse.
+    /// Accompaniment is estimated from the mix, reducing model memory use.
+    #[cfg(feature = "ai")]
+    pub fn with_models_low_memory(directory: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        let mut engine = Self::default();
+        engine.analyzer.inference =
+            crate::analysis::Inference::load_low_memory(directory.as_ref())?;
         Ok(engine)
     }
 

@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-// Share a modest CPU budget across all player workers. Preserve an explicit
+// Share up to four CPU workers across player inference. Preserve an explicit
 // RTen thread setting, including single-threaded playback hosts.
 pub(crate) fn options() -> Option<RunOptions> {
     static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
@@ -14,9 +14,7 @@ pub(crate) fn options() -> Option<RunOptions> {
             return None;
         }
         let cpus = thread::available_parallelism().map_or(1, usize::from);
-        Some(Arc::new(ThreadPool::with_num_threads(
-            cpus.div_ceil(4).min(4),
-        )))
+        Some(Arc::new(ThreadPool::with_num_threads(cpus.min(4))))
     });
     pool.as_ref()
         .map(|p| RunOptions::default().with_thread_pool(Some(Arc::clone(p))))

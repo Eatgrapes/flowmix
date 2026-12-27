@@ -12,7 +12,7 @@ use std::{
 
 const USAGE: &str = "\
 Usage: cargo run --release --example transition -- A B OUT.wav [--automix SECONDS] [--compare | --dsp | --continuous]
-Uses FFmpeg and 16-30 seconds from each edge. AI weights: FLOWMIX_MODEL_DIR or ./models.
+Uses FFmpeg and 10 seconds per edge by default. AI weights: FLOWMIX_MODEL_DIR or ./models.
 --automix N   Allow early cuts inside the last and first N seconds (1-30, AI only)
 --compare     Also write OUT-dsp.wav and OUT-direct.wav for listening tests
 --dsp         Use signal analysis only, without model files
@@ -58,14 +58,14 @@ fn main() -> Result<()> {
             let dir = env::var_os("FLOWMIX_MODEL_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models"));
-            Engine::with_models(&dir).with_context(|| {
+            Engine::with_models_low_memory(&dir).with_context(|| {
                 format!("loading AI weights from {} (or use --dsp)", dir.display())
             })?
         }
         _ => bail!("{USAGE}"),
     };
     let format = Format::new(audio::RATE, 2)?;
-    let seconds = window.unwrap_or(16).max(16) as usize;
+    let seconds = window.unwrap_or(10) as usize;
     let left = audio::decode(Path::new(&args[0]), Boundary::Tail, seconds)?;
     let right = audio::decode(Path::new(&args[1]), Boundary::Head, seconds)?;
     let a = TrackView::new(&left, format)?;

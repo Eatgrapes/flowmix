@@ -10,11 +10,11 @@ use transform::{BINS, HOP, STEPS, Transform};
 
 const RATE: u32 = 44_100;
 
-/// Spleeter 2-stem inference using the two float32 sherpa-onnx exports.
-/// Load once on a worker. Models are supplied by the application, never fetched.
+/// Spleeter vocal inference. Load once on a worker.
+/// Models are supplied by the application, never fetched.
 pub struct VocalSeparator {
     voice: Network,
-    backing: Network,
+    backing: Option<Network>,
     transform: Transform,
 }
 
@@ -24,7 +24,17 @@ impl VocalSeparator {
     pub fn load(voice: impl AsRef<Path>, backing: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self {
             voice: Network::load(voice.as_ref())?,
-            backing: Network::load(backing.as_ref())?,
+            backing: Some(Network::load(backing.as_ref())?),
+            transform: Transform::new(),
+        })
+    }
+
+    /// Load only `vocals.onnx` and estimate accompaniment from the mixture.
+    /// This lowers the model-weight footprint at the cost of separation accuracy.
+    pub(crate) fn load_vocals_only(voice: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self {
+            voice: Network::load(voice.as_ref())?,
+            backing: None,
             transform: Transform::new(),
         })
     }
@@ -79,18 +89,33 @@ impl VocalSeparator {
             if context.expired() {
                 return Ok(None);
             }
-            let Some(backing) = self
-                .backing
-                .predict(&magnitudes, used.clone(), context)
-                .context("estimating accompaniment")?
-            else {
-                return Ok(None);
-            };
-            for c in 0..2 {
-                let bins = (c * STEPS + used.start) * BINS..(c * STEPS + used.end) * BINS;
-                for (v, &b) in voice[bins.clone()].iter_mut().zip(&backing[bins]) {
-                    let vv = *v * *v;
-                    *v = (vv + 5e-11) / (vv + b * b + 1e-10);
+            if let Some(backing) = &self.backing {
+                let Some(backing) = backing
+                    .predict(&magnitudes, used.clone(), context)
+                    .context("estimating accompaniment")?
+                else {
+                    return Ok(None);
+                };
+                for c in 0..2 {
+                    let bins = (c * STEPS + used.start) * BINS..(c * STEPS + used.end) * BINS;
+                    for (v, &b) in voice[bins.clone()].iter_mut().zip(&backing[bins]) {
+                        let vv = *v * *v;
+                        *v = (vv + 5e-11) / (vv + b * b + 1e-10);
+                    }
+                }
+            } else {
+                for c in 0..2 {
+                    for step in used.clone() {
+                        let offset = (c * STEPS + step) * BINS;
+                        for (v, &mix) in voice[offset..offset + BINS]
+                            .iter_mut()
+                            .zip(&magnitudes[offset..offset + BINS])
+                        {
+                            let backing = 1.6 * (mix - *v).max(0.0);
+                            let vv = *v * *v;
+                            *v = (vv + 5e-11) / (vv + backing * backing + 1e-10);
+                        }
+                    }
                 }
             }
             // Earlier windows have already contributed to the three hops

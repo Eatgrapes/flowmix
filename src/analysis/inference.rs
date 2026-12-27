@@ -76,12 +76,23 @@ impl Prediction {
 
 impl Inference {
     pub fn load(dir: &Path) -> Result<Self, Error> {
+        Self::load_models(dir, false)
+    }
+
+    pub fn load_low_memory(dir: &Path) -> Result<Self, Error> {
+        Self::load_models(dir, true)
+    }
+
+    fn load_models(dir: &Path, low_memory: bool) -> Result<Self, Error> {
         let beats = NeuralBeats::load(
             dir.join("mel_spectrogram.onnx"),
             dir.join("beat_this_small.onnx"),
         )?;
-        let separator =
-            VocalSeparator::load(dir.join("vocals.onnx"), dir.join("accompaniment.onnx"))?;
+        let separator = if low_memory {
+            VocalSeparator::load_vocals_only(dir.join("vocals.onnx"))?
+        } else {
+            VocalSeparator::load(dir.join("vocals.onnx"), dir.join("accompaniment.onnx"))?
+        };
         Ok(Self::Loaded(Box::new(Models {
             beats,
             separator,
@@ -139,9 +150,9 @@ impl Inference {
         }
         if matches!(self, Self::Auto) {
             *self = if let Some(dir) = env::var_os("FLOWMIX_MODEL_DIR") {
-                Self::load(Path::new(&dir))?
+                Self::load_low_memory(Path::new(&dir))?
             } else if Path::new("models/beat_this_small.onnx").is_file() {
-                Self::load(Path::new("models"))?
+                Self::load_low_memory(Path::new("models"))?
             } else {
                 Self::Off
             };

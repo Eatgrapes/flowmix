@@ -10,6 +10,7 @@ pub(crate) struct Blend {
     pub handover: usize,
     pub gain: f32,
     pub locked: bool,
+    pub matching_attack: bool,
     pub part: Part,
 }
 
@@ -102,6 +103,7 @@ impl Grid<'_> {
         gain: f32,
         part: Part,
         quality: f32,
+        matching_attack: bool,
     ) -> Candidate {
         let cut = matches!(part, Part::Cut { .. });
         let drift = (self.left.bpm() / self.right.bpm() - 1.0).abs() * handover as f32;
@@ -120,6 +122,7 @@ impl Grid<'_> {
                 handover,
                 gain,
                 locked,
+                matching_attack,
                 part,
             }),
             bass_swap: true,
@@ -158,6 +161,7 @@ impl Grid<'_> {
                 gain,
                 Part::Intro,
                 0.95,
+                false,
             ));
         }
 
@@ -187,7 +191,14 @@ impl Grid<'_> {
                 Clock::linear(0, len),
                 Clock::linear(lead - pickup, rest + pickup),
             );
-            return Some(self.candidate(time, lead, gain, Part::Backing { from: pickup }, 0.95));
+            return Some(self.candidate(
+                time,
+                lead,
+                gain,
+                Part::Backing { from: pickup },
+                0.95,
+                false,
+            ));
         }
         None
     }
@@ -227,6 +238,7 @@ impl Grid<'_> {
                     let Some(gain) = layer_gain(outgoing, incoming, full) else {
                         continue;
                     };
+                    let matching_attack = matching_attack(a, exit, b, entry, self.beat);
                     let next = section(b, entry, entry + post);
                     let lift = (level(next, |x| x.rms) / level(incoming, |x| x.rms).max(1e-5)
                         - 0.8)
@@ -251,7 +263,10 @@ impl Grid<'_> {
                         attack: lead - (entry - attack),
                         instrumental: full,
                     };
-                    best = Some((quality, self.candidate(time, lead, gain, part, quality)));
+                    best = Some((
+                        quality,
+                        self.candidate(time, lead, gain, part, quality, matching_attack),
+                    ));
                 }
             }
         }
@@ -290,6 +305,30 @@ impl Grid<'_> {
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
         (floor < 0.37).then_some((frame, 1.0 - floor / 0.37))
     }
+}
+
+fn matching_attack(
+    left: &Analyzed<'_>,
+    left_frame: usize,
+    right: &Analyzed<'_>,
+    right_frame: usize,
+    beat: usize,
+) -> bool {
+    let profile = |edge: &Analyzed<'_>, frame: usize| {
+        let before = beat.min(edge.track.format.ms(50));
+        let after = beat.min(edge.track.format.ms(110));
+        let region = section(edge, frame.saturating_sub(before), frame + after);
+        (
+            region.iter().map(|x| x.onset).fold(0.0, f32::max),
+            region.iter().map(|x| x.bass).fold(0.0, f32::max),
+        )
+    };
+    let (onset_a, bass_a) = profile(left, left_frame);
+    let (onset_b, bass_b) = profile(right, right_frame);
+    onset_a >= 0.24
+        && onset_b >= 0.24
+        && (onset_a - onset_b).abs() <= 0.30
+        && (bass_a - bass_b).abs() <= 0.30
 }
 
 fn similarity(a: &[Block], b: &[Block]) -> f32 {
