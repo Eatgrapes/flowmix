@@ -36,6 +36,8 @@ pub enum Reason {
     NoRoom,
     Deadline,
     OriginalPreferred,
+    /// No admissible rendered mix reached the requested minimum score.
+    BelowThreshold,
     Discontinuity,
     SmoothEnvelope,
     AlignedPhrases,
@@ -51,6 +53,9 @@ pub enum Reason {
 pub struct Decision {
     pub strategy: Strategy,
     pub reason: Reason,
+    /// Heuristic quality of the best rendered transition, in 0–100 points.
+    /// Retained on threshold rejection. `None` means no mix could be scored.
+    pub score: Option<f32>,
     /// Number of rendered challengers, excluding the original join.
     pub evaluated: usize,
     /// Linear true peak including the two splices, absent for untouched joins.
@@ -87,6 +92,7 @@ impl Prepared {
             decision: Decision {
                 strategy: Strategy::Gapless,
                 reason,
+                score: None,
                 evaluated: 0,
                 true_peak: None,
                 bass_swap: false,

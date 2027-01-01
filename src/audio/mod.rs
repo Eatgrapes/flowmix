@@ -2,7 +2,7 @@ mod track;
 
 pub use track::{AlbumTrack, Beat, TrackView};
 
-use crate::Error;
+use crate::{Boundary, Error};
 use std::time::{Duration, Instant};
 
 /// Channel-interleaved f32 PCM with one clock tick per frame.
@@ -37,9 +37,9 @@ impl Format {
         ((u64::from(self.rate) * millis as u64 + 500) / 1000) as usize
     }
 
-    pub(crate) fn boundary_frames(self, duration: Duration) -> usize {
-        let duration = duration.min(Duration::from_secs(30));
-        (duration.as_nanos() * u128::from(self.rate) / 1_000_000_000) as usize
+    fn duration_frames(self, duration: Duration) -> usize {
+        let n = duration.as_nanos() * u128::from(self.rate) / 1_000_000_000;
+        n.min(usize::MAX as u128) as usize
     }
 
     pub(crate) fn frames(self, samples: usize) -> Result<usize, Error> {
@@ -47,6 +47,27 @@ impl Format {
             return Err(Error::PartialFrame);
         }
         Ok(samples / self.channels)
+    }
+}
+
+/// Search from one edge of the supplied PCM. Percentages use the length of
+/// that input, rounded down to a frame. Both forms stop at the available audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchWindow {
+    Time(Duration),
+    Percent(u8),
+}
+
+impl SearchWindow {
+    /// Number of frames to retain from this edge. Percentages above 100
+    /// select all available frames. A zero-sized window disables mixing.
+    pub fn frames(self, format: Format, available: usize) -> usize {
+        match self {
+            Self::Time(duration) => format.duration_frames(duration).min(available),
+            Self::Percent(percent) => {
+                (available as u128 * u128::from(percent.min(100)) / 100) as usize
+            }
+        }
     }
 }
 
@@ -60,10 +81,27 @@ pub enum Mode {
     /// Analyze the pair even if the album metadata is consecutive.
     Playlist,
     /// Allow cuts within the last and first `window` of the two tracks.
-    /// Search is limited to the analyzed audio (at most 30 seconds per side).
     AutoMix { window: Duration },
+    /// Independent search bounds for A's outro and B's intro.
+    AutoMixRange {
+        tail: SearchWindow,
+        head: SearchWindow,
+    },
     /// Leave A at the playback cursor without waiting for its outro.
     Skip,
+}
+
+impl Mode {
+    pub(crate) fn search(self, side: Boundary) -> Option<SearchWindow> {
+        match self {
+            Self::AutoMix { window } => Some(SearchWindow::Time(window)),
+            Self::AutoMixRange { tail, head } => Some(match side {
+                Boundary::Tail => tail,
+                Boundary::Head => head,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -95,10 +133,6 @@ impl Context {
     }
 
     pub(crate) fn limit(self, format: Format) -> usize {
-        let duration = match self.mode {
-            Mode::AutoMix { window } => self.max_duration.min(window),
-            _ => self.max_duration,
-        };
-        format.boundary_frames(duration)
+        format.duration_frames(self.max_duration.min(Duration::from_secs(30)))
     }
 }

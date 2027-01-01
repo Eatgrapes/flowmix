@@ -99,57 +99,20 @@ pub(super) fn aligned(pair: &Pair<'_>) -> Option<Candidate> {
         }
         let left = &left[stop_a - n..=stop_a];
         let right = &right[start_b..=start_b + n];
-        let distances = |grid: &[Beat]| {
-            grid.iter()
-                .map(|b| (b.frame - grid[0].frame) as usize)
-                .collect::<Vec<_>>()
-        };
-        let mut ba = distances(left);
-        let mut bb = distances(right);
-        let da = ba[n] as f64;
-        let db = bb[n] as f64;
-        if da <= 0.0 || db <= 0.0 || (da.max(db) / da.min(db)) > 1.0301 {
+        let Some((timeline, bend)) = synchronize(pair, left, right, lead, trail, 0.03) else {
             continue;
-        }
-        if lead + ba[n] + trail > pair.available_a || lead + bb[n] + trail > b.track.frames() {
-            continue;
-        }
-        let span = (2.0 * da * db / (da + db)).round() as usize;
-        if span + lead + trail > pair.limit {
-            continue;
-        }
-        let bend = 2.0 * (da - db) / (da + db);
-        // Ignore sub-hop jitter shared by both beat grids. Re-synthesizing
-        // two already synchronized recordings only adds phase errors.
-        let same = ba
-            .iter()
-            .zip(&bb)
-            .all(|(x, y)| x.abs_diff(*y) <= a.track.format.ms(4));
-        let timeline = if same {
-            Timeline::overlap(lead + ba[n].min(bb[n]) + trail)
-        } else {
-            if !cfg!(feature = "stretch") || !stable(&ba, span, bend) || !stable(&bb, span, bend) {
-                continue;
-            }
-            let clock = |beats: &mut Vec<usize>| Clock {
-                offset: 0,
-                length: lead + span + trail,
-                consumed: lead + beats[n] + trail,
-                warp: Some(Warp {
-                    lead,
-                    span,
-                    bend,
-                    beats: std::mem::take(beats),
-                }),
-            };
-            Timeline::new(clock(&mut ba), clock(&mut bb))
         };
         let Some(mut candidate) = pair.overlap(Strategy::BeatMatch, timeline) else {
             continue;
         };
         let downbeats = left[0].downbeat && right[0].downbeat;
-        candidate.benefit += 0.39 * ra.confidence().min(rb.confidence())
-            + if downbeats { 0.09 } else { 0.0 }
+        let active = candidate
+            .time
+            .frames()
+            .saturating_sub(a.info.quiet_frames + b.info.quiet_frames);
+        let audible = (active as f32 / a.track.format.ms(650) as f32).min(1.0);
+        candidate.benefit += audible
+            * (0.39 * ra.confidence().min(rb.confidence()) + if downbeats { 0.09 } else { 0.0 })
             - bend.abs() as f32 * 2.0;
         if n < meter {
             candidate.benefit -= 0.13;
@@ -199,6 +162,12 @@ pub(super) fn handoff(pair: &Pair<'_>, room: usize) -> Option<Candidate> {
     if trail.abs_diff(decay) > period / 2 {
         return None;
     }
+    // Grid confidence alone does not tell us how closely the audible release
+    // and pickup land on that grid. Discount an imprecise handoff.
+    let offset = trail
+        .abs_diff(decay)
+        .max(pickup.abs_diff(b.info.quiet_frames));
+    let alignment = 1.0 - offset as f32 / period as f32;
     let intro = b
         .span(pickup + period)
         .iter()
@@ -230,17 +199,69 @@ pub(super) fn handoff(pair: &Pair<'_>, room: usize) -> Option<Candidate> {
             fade: 0..len,
             layer: super::Layer::None,
             bass_swap: false,
-            benefit: benefit + 0.39 * confidence,
+            benefit: benefit + 0.39 * confidence * alignment,
         });
     }
     None
 }
 
-fn stable(beats: &[usize], span: usize, bend: f64) -> bool {
+pub(super) fn synchronize(
+    pair: &Pair<'_>,
+    left: &[Beat],
+    right: &[Beat],
+    lead: usize,
+    trail: usize,
+    max_change: f64,
+) -> Option<(Timeline, f64)> {
+    let length = |grid: &[Beat]| (grid.last().unwrap().frame - grid[0].frame) as usize;
+    let (da, db) = (length(left), length(right));
+    if da.min(db) == 0
+        || da.max(db) as f64 > (1.0 + max_change) * da.min(db) as f64
+        || lead + da + trail > pair.available_a
+        || lead + db + trail > pair.available_b
+    {
+        return None;
+    }
+    let (a, b) = (da as f64, db as f64);
+    let bend = 2.0 * (a - b) / (a + b);
+    let jitter = pair.a.track.format.ms(12) as u64;
+    if left
+        .iter()
+        .zip(right)
+        .all(|(x, y)| (x.frame - left[0].frame).abs_diff(y.frame - right[0].frame) <= jitter)
+    {
+        let len = lead + da.min(db) + trail;
+        return (len <= pair.limit).then(|| (Timeline::overlap(len), bend));
+    }
+    let span = (2.0 * a * b / (a + b)).round() as usize;
+    if !cfg!(feature = "stretch") || span + lead + trail > pair.limit {
+        return None;
+    }
+    let clock = |grid: &[Beat], consumed: usize| {
+        let beats: Vec<_> = grid
+            .iter()
+            .map(|b| (b.frame - grid[0].frame) as usize)
+            .collect();
+        stable(&beats, span, bend, max_change).then_some(Clock {
+            offset: 0,
+            length: lead + span + trail,
+            consumed: lead + consumed + trail,
+            warp: Some(Warp {
+                lead,
+                span,
+                bend,
+                beats,
+            }),
+        })
+    };
+    Some((Timeline::new(clock(left, da)?, clock(right, db)?), bend))
+}
+
+fn stable(beats: &[usize], span: usize, bend: f64, max_change: f64) -> bool {
     let n = (beats.len() - 1) as f64;
     let swing = bend.abs() * 0.5;
     beats.windows(2).all(|p| {
         let ratio = (p[1] - p[0]) as f64 * n / span as f64;
-        ratio * (1.0 - swing) >= 0.968 && ratio * (1.0 + swing) <= 1.032
+        ratio * (1.0 - swing) >= 0.998 - max_change && ratio * (1.0 + swing) <= 1.002 + max_change
     })
 }

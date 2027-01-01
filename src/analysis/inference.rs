@@ -117,6 +117,7 @@ impl Inference {
         key: Key,
         track: TrackView<'a>,
         side: Boundary,
+        source_frames: usize,
     ) -> Option<Analyzed<'a>> {
         let Self::Loaded(models) = self else {
             return None;
@@ -129,6 +130,7 @@ impl Inference {
         let (blocks, info) = prediction.descriptors.as_ref()?;
         Some(Analyzed {
             track,
+            source_frames,
             side,
             hop: track.format.ms(10),
             blocks: Arc::clone(blocks),
@@ -141,7 +143,7 @@ impl Inference {
         &mut self,
         key: Key,
         track: TrackView<'_>,
-        mono: &[f32],
+        sign: f32,
         side: Boundary,
         context: Context,
     ) -> Result<Option<&mut Prediction>, Error> {
@@ -182,7 +184,7 @@ impl Inference {
         });
         prediction.rebase(track.start);
         if track.beats.is_empty() && prediction.beats.is_none() && !context.expired() {
-            let beats = models.beats.infer(track, Some(mono), context);
+            let beats = models.beats.infer(track, sign, context);
             if context.expired() {
                 return Ok(None);
             }

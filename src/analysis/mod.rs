@@ -45,6 +45,9 @@ pub(crate) struct Block {
     pub onset: f32,
     pub bass: f32,
     pub flux: f32,
+    pub kick: f32,
+    pub width: f32,
+    pub brightness: f32,
     pub chroma: [f32; 12],
     pub tonality: f32,
     pub voice: f32,
@@ -56,6 +59,7 @@ pub(crate) struct Block {
 /// A reusable boundary analysis tied to the exact borrowed PCM it describes.
 pub struct Analyzed<'a> {
     pub(crate) track: TrackView<'a>,
+    pub(crate) source_frames: usize,
     pub(crate) side: Boundary,
     pub(crate) hop: usize,
     pub(crate) blocks: Arc<Vec<Block>>,
@@ -100,7 +104,6 @@ impl Analyzed<'_> {
 #[derive(Default)]
 pub(crate) struct Analyzer {
     spectrum: Option<Spectrum>,
-    mono: Vec<f32>,
     #[cfg(feature = "ai")]
     pub(crate) inference: Inference,
 }
@@ -113,7 +116,11 @@ impl Analyzer {
         context: Context,
     ) -> Result<Option<Analyzed<'a>>, Error> {
         let format = track.format;
-        let frames = track.frames().min(format.ms(30_000));
+        let source_frames = track.frames();
+        let frames = context.mode.search(side).map_or_else(
+            || source_frames.min(format.ms(30_000)),
+            |window| window.frames(format, source_frames),
+        );
         let start = match side {
             Boundary::Tail => track.frames() - frames,
             Boundary::Head if track.start == 0 => 0,
@@ -127,7 +134,9 @@ impl Analyzer {
         #[cfg(feature = "ai")]
         let key = self.inference.key(track);
         #[cfg(feature = "ai")]
-        if let Some(cached) = key.and_then(|key| self.inference.recall(key, track, side)) {
+        if let Some(cached) =
+            key.and_then(|key| self.inference.recall(key, track, side, source_frames))
+        {
             return Ok(Some(cached));
         }
         let hop = format.ms(10);
@@ -153,10 +162,10 @@ impl Analyzer {
         #[cfg(feature = "ai")]
         let mut prediction = None;
         if max_rms > 1e-6 {
-            let mono = downmix(track, &mut self.mono);
+            let sign = stereo_polarity(track);
             #[cfg(feature = "ai")]
             if let Some(key) = key {
-                prediction = self.inference.predict(key, track, mono, side, context)?;
+                prediction = self.inference.predict(key, track, sign, side, context)?;
                 if context.expired() {
                     return Ok(None);
                 }
@@ -172,7 +181,7 @@ impl Analyzer {
                 if i % 64 == 0 && context.expired() {
                     return Ok(None);
                 }
-                spectrum.measure(mono, (i * hop + hop / 2).min(frames), block);
+                spectrum.measure(track, sign, (i * hop + hop / 2).min(frames), block);
                 block.onset = block.onset.max(block.flux * 0.78);
             }
         }
@@ -200,7 +209,7 @@ impl Analyzer {
         let rhythm = if !input.beats.is_empty() {
             Rhythm::supplied(input, input.beats)
         } else {
-            rhythm::detect(track, &blocks, hop)
+            rhythm::detect(track, &blocks, hop, side)
         };
         let (momentary, short_term) = loudness(track, side)?;
         let info = Summary {
@@ -215,6 +224,7 @@ impl Analyzer {
         };
         let analyzed = Analyzed {
             track,
+            source_frames,
             side,
             hop,
             blocks: Arc::new(blocks),
@@ -242,17 +252,21 @@ pub(crate) fn mean_square(samples: &[f32]) -> f32 {
         / samples.len().max(1) as f32
 }
 
-fn downmix<'a>(track: TrackView<'a>, buffer: &'a mut Vec<f32>) -> &'a [f32] {
-    if track.format.channels() == 1 {
-        return track.samples;
+pub(crate) fn chroma_similarity(a: &[f32; 12], b: &[f32; 12]) -> f32 {
+    let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
     }
-    buffer.clear();
-    buffer.extend(stereo_mix(track.samples));
-    buffer
+    (ab / (aa * bb).sqrt().max(1e-9)).min(1.0)
 }
 
-fn stereo_mix(pcm: &[f32]) -> impl ExactSizeIterator<Item = f32> + '_ {
-    let pairs = pcm.as_chunks::<2>().0;
+fn stereo_polarity(track: TrackView<'_>) -> f32 {
+    if track.format.channels() == 1 {
+        return 1.0;
+    }
+    let pairs = track.samples.as_chunks::<2>().0;
     // Select one polarity for the whole track, including when it is streamed
     // in blocks. Treat a mid channel below 5% of stereo power as cancellation.
     let (mut mid, mut total) = (0.0, 0.0);
@@ -260,8 +274,7 @@ fn stereo_mix(pcm: &[f32]) -> impl ExactSizeIterator<Item = f32> + '_ {
         mid += f64::from((l + r).powi(2));
         total += f64::from(l * l + r * r);
     }
-    let sign = if mid < 0.1 * total { -1.0 } else { 1.0 };
-    pairs.iter().map(move |[l, r]| (l + sign * r) * 0.5)
+    if mid < 0.1 * total { -1.0 } else { 1.0 }
 }
 
 fn loudness(track: TrackView<'_>, side: Boundary) -> Result<(f32, f32), Error> {

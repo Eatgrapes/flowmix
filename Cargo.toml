@@ -13,7 +13,7 @@ include = ["/src/**", "/examples/**", "/Cargo.toml", "/Cargo.lock", "/LICENSE"]
 all-features = true
 
 [features]
-default = ["stretch", "ai"]
+default = ["stretch"]
 ai = ["neural-beats", "separation", "dep:bytemuck", "dep:xxhash-rust"]
 stretch = ["dep:audio-stretch"]
 neural-beats = ["dep:beat-this", "dep:anyhow", "dep:rten", "dep:rten-tensor"]
@@ -40,6 +40,6 @@ lyric-captions = { version = "1", optional = true }
 roxmltree = { version = "0.21", default-features = false, features = ["std"], optional = true }
 subtp = { version = "0.2", optional = true }
 
-[[example]]
-name = "transition"
-required-features = ["ai"]
+[dev-dependencies]
+anyhow = "1"
+bytemuck = "1"

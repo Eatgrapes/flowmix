@@ -31,11 +31,26 @@ impl Engine {
     }
 
     /// Disable model discovery and inference, even when weights are installed.
-    #[cfg(feature = "ai")]
     pub fn dsp() -> Self {
-        let mut engine = Self::default();
-        engine.analyzer.inference = crate::analysis::Inference::Off;
-        engine
+        #[cfg(not(feature = "ai"))]
+        return Self::default();
+        #[cfg(feature = "ai")]
+        {
+            let mut engine = Self::default();
+            engine.analyzer.inference = crate::analysis::Inference::Off;
+            engine
+        }
+    }
+
+    /// Keep the original, unmodified join when the best rendered mix scores
+    /// below this inclusive 0–100 threshold. `None` restores normal selection.
+    /// Explicit skips and continuous or consecutive album playback take priority.
+    pub fn set_min_score(&mut self, minimum: Option<f32>) -> Result<(), Error> {
+        if minimum.is_some_and(|score| !(0.0..=100.0).contains(&score)) {
+            return Err(Error::InvalidScore);
+        }
+        self.renderer.min_score = minimum;
+        Ok(())
     }
 
     /// Prepare an original join, a rendered transition, or a manual skip.
@@ -48,6 +63,13 @@ impl Engine {
     ) -> Result<Prepared, Error> {
         if let Some(join) = direct(a, b, context)? {
             return Ok(join);
+        }
+        for (side, track) in [(Boundary::Tail, a), (Boundary::Head, b)] {
+            if context.mode.search(side).is_some_and(|window| {
+                window.frames(track.format, track.frames()) < track.format.ms(10)
+            }) {
+                return Ok(Prepared::direct(a.format, a.end(), Reason::NoRoom));
+            }
         }
         let deadline = || Prepared::direct(a.format, a.end(), Reason::Deadline);
         let Some(a) = self.analyzer.run(a, Boundary::Tail, context)? else {
@@ -65,9 +87,27 @@ impl Engine {
         track: TrackView<'a>,
         side: Boundary,
     ) -> Result<Analyzed<'a>, Error> {
+        self.analyze_for(track, side, Mode::Auto)
+    }
+
+    /// Analyze the complete search window for this mode. A later
+    /// `prepare_analyzed` call can narrow the search but cannot add missing audio.
+    pub fn analyze_for<'a>(
+        &mut self,
+        track: TrackView<'a>,
+        side: Boundary,
+        mode: Mode,
+    ) -> Result<Analyzed<'a>, Error> {
         Ok(self
             .analyzer
-            .run(track, side, Context::default())?
+            .run(
+                track,
+                side,
+                Context {
+                    mode,
+                    ..Context::default()
+                },
+            )?
             .expect("no deadline supplied"))
     }
 
@@ -97,7 +137,7 @@ fn direct(a: TrackView<'_>, b: TrackView<'_>, context: Context) -> Result<Option
     }
     let reason = match context.mode {
         Mode::Continuous => Reason::ContinuousRecording,
-        Mode::Auto | Mode::AutoMix { .. }
+        Mode::Auto | Mode::AutoMix { .. } | Mode::AutoMixRange { .. }
             if a.album.zip(b.album).is_some_and(|(x, y)| x.followed_by(y)) =>
         {
             Reason::ConsecutiveAlbum

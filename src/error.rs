@@ -19,6 +19,8 @@ pub enum Error {
     InvalidStem,
     #[error("expected the tail of A and the head of B, in that order")]
     WrongBoundary,
+    #[error("minimum mix score must be between 0 and 100")]
+    InvalidScore,
     #[error("audio measurement failed: {0}")]
     Meter(#[from] ebur128::Error),
     #[cfg(feature = "lyrics")]

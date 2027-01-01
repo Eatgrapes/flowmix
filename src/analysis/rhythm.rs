@@ -1,3 +1,6 @@
+mod accents;
+mod pulse;
+
 use super::Block;
 use crate::{Beat, TrackView};
 
@@ -65,188 +68,117 @@ impl Rhythm {
     }
 }
 
-pub(super) fn detect(track: TrackView<'_>, blocks: &[Block], hop: usize) -> Option<Rhythm> {
-    if blocks.len() < 150 {
-        return None;
+pub(super) fn detect(
+    track: TrackView<'_>,
+    blocks: &[Block],
+    hop: usize,
+    side: crate::Boundary,
+) -> Option<Rhythm> {
+    let fps = track.format.sample_rate() as f64 / hop as f64;
+    let mut grid = pulse::track(blocks, fps, side)?;
+    for position in &mut grid.positions {
+        *position *= hop as f64;
     }
-    let fps = track.format.sample_rate() as f32 / hop as f32;
-    let max = blocks.iter().map(|b| b.rms).fold(0.0, f32::max);
-    let mut envelope = vec![0.0; blocks.len()];
-    let mut events = Vec::new();
-    for (i, triple) in blocks.windows(3).enumerate() {
-        let b = triple[1];
-        let onset = b.onset;
-        if onset < 0.22
-            || onset < triple[0].onset
-            || onset <= triple[2].onset
-            || b.rms < (max * 0.028).max(1e-5)
-        {
-            continue;
-        }
-        let weight = onset * (b.rms / max).sqrt() * (1.0 + b.bass * 0.5);
-        envelope[i] += weight * 0.5;
-        envelope[i + 1] += weight;
-        envelope[i + 2] += weight * 0.5;
-        events.push((i + 1, weight));
-    }
-    if events.len() < 4 {
-        return None;
-    }
-    let energy = envelope.iter().map(|v| v * v).sum::<f32>();
-    if energy < 1e-6 {
-        return None;
-    }
-    let min_lag = (60.0 * fps / 195.0).floor() as usize;
-    let max_lag = ((60.0 * fps / 63.0).ceil() as usize).min(blocks.len() / 3);
-    let correlation = |lag: usize| -> f32 {
-        if lag >= envelope.len() {
-            return 0.0;
-        }
-        let dot = envelope
-            .iter()
-            .zip(&envelope[lag..])
-            .map(|(a, b)| a * b)
-            .sum::<f32>();
-        dot / energy
-    };
-    let mut best_score = 0.0;
-    let mut lag = 0;
-    for n in min_lag..=max_lag {
-        let pace = 60.0 * fps / n as f32;
-        let preference = 1.0 - 0.2 * (pace / 118.0).log2().abs();
-        let score = (correlation(n) + 0.3 * correlation(n * 2)) * preference;
-        if score > best_score {
-            best_score = score;
-            lag = n;
-        }
-    }
-    if best_score < 0.24 {
-        return None;
-    }
-    let mut phase_strength = vec![0.0; lag];
-    for (i, &v) in envelope.iter().enumerate() {
-        phase_strength[i % lag] += v;
-    }
-    let mut phase = phase_strength
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))?
-        .0 as f64;
-    let mut period = lag as f64;
-    // A fractional period avoids accumulating one hop of drift per bar.
-    let mut matched = Vec::new();
-    for radius in [0.18, 0.085, 0.06] {
-        matched.clear();
-        for &(i, weight) in &events {
-            let beat = ((i as f64 - phase) / period).round();
-            if (i as f64 - phase - beat * period).abs() <= period * radius {
-                matched.push((beat, i as f64, f64::from(weight)));
-            }
-        }
-        if matched.len() < 4 {
-            return None;
-        }
-        let sum = matched.iter().map(|x| x.2).sum::<f64>();
-        let avg_x = matched.iter().map(|x| x.0 * x.2).sum::<f64>() / sum;
-        let avg_y = matched.iter().map(|x| x.1 * x.2).sum::<f64>() / sum;
-        let mut cov = 0.0;
-        let mut var = 0.0;
-        for &(x, y, w) in &matched {
-            cov += w * (x - avg_x) * (y - avg_y);
-            var += w * (x - avg_x).powi(2);
-        }
-        if var <= 1e-6 {
-            return None;
-        }
-        period = cov / var;
-        phase = avg_y - period * avg_x;
-    }
-    if !(min_lag as f64 - 1.0..=max_lag as f64 + 1.0).contains(&period) {
-        return None;
-    }
-    let covered = (matched.len() as f64 * period / blocks.len() as f64).min(1.0);
-    let residual = matched
-        .iter()
-        .map(|(x, y, _)| (y - phase - period * x).abs())
-        .sum::<f64>()
-        / matched.len() as f64;
-    let confidence = (covered * (1.0 - residual / (0.1 * period)).clamp(0.0, 1.0)).sqrt() as f32
-        * (best_score / 0.65).min(1.0);
-    if confidence < 0.4 {
-        return None;
-    }
-    // An onset is measured over a hop, not at its left edge. Snap a periodic
-    // fit touching both ends as a whole instead of shortening its first beat.
-    phase = (phase + 0.5).rem_euclid(period);
-    if phase > period - 2.0 {
-        phase -= period;
-    }
-    let extent = track.frames() as f64 / hop as f64;
-    let beat_count = ((extent - phase) / period).round();
-    if phase.abs() <= 1.5 && (beat_count * period - extent).abs() <= 1.5 {
-        phase = 0.0;
-        period = extent / beat_count;
-    }
-    let mut beats = Vec::new();
-    let mut index = 0;
-    while phase + index as f64 * period <= extent + 1.5 {
-        let frame = (phase + index as f64 * period) * hop as f64;
-        let frame = frame.round().clamp(0.0, track.frames() as f64) as u64;
-        beats.push(Beat {
-            frame: track.start + frame,
+    // Refine before clipping. A spectral peak just before frame zero can
+    // otherwise shift the first interval twice and invalidate the tempo ramp.
+    refine(track, &mut grid.positions);
+    let tolerance = track.format.ms(4) as f64;
+    let end = track.frames() as f64;
+    let mut beats: Vec<_> = grid
+        .positions
+        .into_iter()
+        .filter(|&pos| pos >= -tolerance && pos <= end + tolerance)
+        .map(|pos| Beat {
+            frame: track.start + pos.round().clamp(0.0, end) as u64,
             downbeat: false,
-        });
-        index += 1;
-    }
-    let meter = accents(&mut beats, track.start, hop, blocks);
+        })
+        .collect();
+    let meter = accents::detect(&mut beats, track.start, hop, blocks, side);
     Some(Rhythm {
-        bpm: 60.0 * fps / period as f32,
-        confidence,
+        bpm: (60.0 * fps / grid.period) as f32,
+        confidence: grid.confidence,
         beats,
         meter,
     })
 }
 
-fn accents(beats: &mut [Beat], start: u64, hop: usize, blocks: &[Block]) -> Option<usize> {
-    let mut best = (0.0, 0, 0);
-    for meter in [3, 4] {
-        if beats.len() < meter * 3 {
+// Spectral peaks can precede the actual drum by half a window. Vote with
+// short-time waveform attacks, keeping offsets coherent across nearby beats.
+fn refine(track: TrackView<'_>, beats: &mut [f64]) {
+    const R: usize = 22;
+    const SIDE: usize = 4;
+    let step = track.format.ms(1);
+    let channels = track.format.channels();
+    let mut hits = Vec::with_capacity(beats.len());
+    let mut peak = 0.0f32;
+    for (i, beat) in beats.iter().enumerate() {
+        let center = beat.round() as usize;
+        let radius = (R + SIDE) * step;
+        if center < radius || center + radius > track.frames() {
             continue;
         }
-        let mut groups = [0.0; 4];
-        let mut counts = [0; 4];
-        for (i, beat) in beats.iter().enumerate() {
-            let idx = (beat.frame - start) as usize / hop;
-            // A synthetic grid endpoint is useful for alignment, not accent evidence.
-            if idx + 2 >= blocks.len() {
-                continue;
-            }
-            let energy = blocks[idx.saturating_sub(2)..(idx + 5).min(blocks.len())]
+        let window = &track.samples[(center - radius) * channels..(center + radius) * channels];
+        let mut energy = [0.0; 2 * (R + SIDE) + 1];
+        for (j, part) in window.chunks_exact(step * channels).enumerate() {
+            let power = part
                 .iter()
-                .map(|b| b.rms * (1.0 + b.bass))
-                .fold(0.0, f32::max);
-            groups[i % meter] += energy;
-            counts[i % meter] += 1;
+                .zip(&part[channels..])
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f32>();
+            energy[j + 1] = energy[j] + power;
         }
-        if counts[..meter].iter().any(|&n| n < 3) {
-            continue;
-        }
-        for i in 0..meter {
-            groups[i] /= counts[i] as f32;
-        }
-        let mean = groups[..meter].iter().sum::<f32>() / meter as f32;
-        for (i, &value) in groups[..meter].iter().enumerate() {
-            let score = value / mean.max(1e-8) - 1.0;
-            if score > best.0 {
-                best = (score, meter, i);
+        let mut hit = (0, 0.0f32);
+        for j in 0..=2 * R {
+            let after = (energy[j + 2 * SIDE] - energy[j + SIDE]).sqrt();
+            let before = (energy[j + SIDE] - energy[j]).sqrt();
+            let strength =
+                (after - before) * (1.0 - 0.35 * (j.abs_diff(R) as f32 / R as f32).powi(2));
+            if strength > hit.1 {
+                hit = (j, strength);
             }
         }
+        peak = peak.max(hit.1);
+        hits.push((i, hit.0, hit.1));
     }
-    if best.0 < 0.12 {
-        return None;
+    if peak < 1e-5 {
+        return;
     }
-    for beat in beats.iter_mut().skip(best.2).step_by(best.1) {
-        beat.downbeat = true;
+    let mut shift = 0.0f32;
+    for (i, beat) in beats.iter_mut().enumerate() {
+        let mut votes = [0.0; 2 * R + 1];
+        let mut total = 0.0;
+        let begin = hits.partition_point(|&(j, _, _)| j + 24 < i);
+        for &(j, x, w) in &hits[begin..] {
+            let distance = i.abs_diff(j);
+            if distance > 24 {
+                break;
+            }
+            let weight = (w / (peak * 0.25)).min(1.0) * (1.0 - distance as f32 / 32.0);
+            votes[x] += weight;
+            total += weight;
+        }
+        let mut best = (0.0, 0.0);
+        for (k, cluster) in votes.windows(5).enumerate() {
+            let sum = cluster.iter().sum::<f32>();
+            if sum > best.0 {
+                let moment = cluster
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| x * (k + j) as f32)
+                    .sum::<f32>();
+                best = (sum, moment / sum - R as f32);
+            }
+        }
+        let target = if best.0 >= 3.0f32.max(0.36 * total) {
+            best.1
+        } else {
+            0.0
+        };
+        shift += if i == 0 {
+            target
+        } else {
+            0.25 * (target - shift)
+        };
+        *beat += f64::from(shift) * step as f64;
     }
-    Some(best.1)
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
-use flowmix::{Boundary, Playback};
+use flowmix::{Boundary, Format, Playback, SearchWindow};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -20,14 +20,16 @@ fn ffmpeg() -> Command {
     cmd
 }
 
-pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
+pub fn decode(path: &Path, side: Boundary, window: SearchWindow) -> Result<Vec<f32>> {
     ensure!(path.is_file(), "Input file not found: {}", path.display());
     let mut cmd = ffmpeg();
     cmd.arg("-i")
         .arg(std::path::absolute(path)?)
         .args(["-map", "0:a:0"]);
-    if side == Boundary::Head {
-        cmd.args(["-t", &seconds.to_string()]);
+    if let SearchWindow::Time(duration) = window
+        && side == Boundary::Head
+    {
+        cmd.args(["-t", &duration.as_secs().to_string()]);
     }
     // Apply identical headroom to every version, including the direct join.
     cmd.args([
@@ -41,25 +43,55 @@ pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
         PCM,
         "pipe:1",
     ]);
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("starting FFmpeg decoder")?;
+    cmd.stdout(Stdio::piped());
+    let capacity = match window {
+        SearchWindow::Time(duration) => {
+            usize::try_from(duration.as_secs())?.saturating_mul(RATE as usize * 2)
+        }
+        SearchWindow::Percent(100) => usize::MAX,
+        SearchWindow::Percent(_) => {
+            // Count decoded frames first. Metadata may include padding or be
+            // approximate on VBR files. Keep only the requested PCM on pass two.
+            let mut count = cmd.spawn().context("starting FFmpeg decoder")?;
+            let bytes = io::copy(&mut count.stdout.take().unwrap(), &mut io::sink())?;
+            ensure!(
+                count.wait()?.success(),
+                "Failed to decode {}",
+                path.display()
+            );
+            let frames = usize::try_from(bytes / FRAME_BYTES as u64)?;
+            window.frames(Format::new(RATE, 2)?, frames) * 2
+        }
+    };
+    ensure!(capacity > 0, "The search window contains no frames");
+    let mut child = cmd.spawn().context("starting FFmpeg decoder")?;
     let mut pipe = child.stdout.take().unwrap();
     // Decode through EOF so VBR seeking and duration estimates cannot move the tail.
-    let mut samples = vec![0.0f32; seconds * RATE as usize * 2];
-    let bytes = bytemuck::cast_slice_mut(&mut samples);
+    let reserve = if matches!(window, SearchWindow::Percent(1..=99)) {
+        capacity
+    } else {
+        capacity.min(2 * RATE as usize * 30)
+    };
+    let mut samples = Vec::<f32>::with_capacity(reserve);
     let mut cursor = 0;
     let mut full = false;
     loop {
+        if cursor == samples.len() * size_of::<f32>() {
+            samples.resize((samples.len() + 65536).min(capacity), 0.0);
+        }
+        let bytes = bytemuck::cast_slice_mut(&mut samples);
         let n = pipe.read(&mut bytes[cursor..])?;
         if n == 0 {
             break;
         }
         cursor += n;
-        if cursor == bytes.len() {
+        if cursor == bytes.len() && samples.len() == capacity {
             full = true;
             cursor = 0;
+            if side == Boundary::Head {
+                io::copy(&mut pipe, &mut io::sink())?;
+                break;
+            }
         }
     }
     ensure!(
@@ -73,7 +105,7 @@ pub fn decode(path: &Path, side: Boundary, seconds: usize) -> Result<Vec<f32>> {
         path.display()
     );
     if full {
-        bytes.rotate_left(cursor);
+        samples.rotate_left(cursor / size_of::<f32>());
     } else {
         samples.truncate(cursor / size_of::<f32>());
     }

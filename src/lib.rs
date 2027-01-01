@@ -7,7 +7,8 @@
 //! Positions count frames, so one stereo frame occupies two `f32` samples.
 //!
 //! ```
-//! use flowmix::{Context, Engine, Format, TrackView};
+//! use flowmix::{Context, Engine, Format, Mode, SearchWindow, TrackView};
+//! use std::time::Duration;
 //!
 //! # fn main() -> Result<(), flowmix::Error> {
 //! let format = Format::new(48_000, 2)?;
@@ -15,8 +16,13 @@
 //! let right = vec![0.0; 96_000];
 //! let a = TrackView::new(&left, format)?;
 //! let b = TrackView::new(&right, format)?;
-//! let mut engine = Engine::default();
-//! let mix = engine.prepare(a, b, Context::default())?;
+//! let mut engine = Engine::dsp();
+//! engine.set_min_score(Some(65.0))?;
+//! let mode = Mode::AutoMixRange {
+//!     tail: SearchWindow::Time(Duration::from_secs(45)),
+//!     head: SearchWindow::Percent(25),
+//! };
+//! let mix = engine.prepare(a, b, Context { mode, ..Context::default() })?;
 //! let mut playback = mix.playback(a, b, 0)?;
 //! let mut block = [0.0; 512];
 //! let frames = playback.read(&mut block)?;
@@ -24,41 +30,44 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Use [`TrackView::with_album`] on both tracks to preserve consecutive album
-//! cuts in [`Mode::Auto`]. Use [`Mode::Continuous`] to force an untouched join.
-//! For queue changes, cache [`Engine::analyze`] results and supply the latest
-//! playback cursor in [`Context::committed_until`] to [`Engine::prepare_analyzed`].
-//! Keep the prepared audio alive until the callback has finished reading it.
+//! # Choosing a transition
 //!
-//! With stable, compatible beats and separated vocals, the planner can introduce
-//! an instrumental layer before the next lead enters. The lower-memory
-//! `Engine::with_models_low_memory` estimates accompaniment from `vocals.onnx`.
-//! `Engine::with_models` and `VocalSeparator::load` use both Spleeter stems for
-//! higher separation accuracy. By default both tracks
-//! keep their full timeline. Opt into early exits and intro skips with
-//! `Mode::AutoMix { window: std::time::Duration::from_secs(30) }`.
-//! The search window bounds each source independently. [`Context::max_duration`]
-//! bounds the rendered mix and defaults to eight seconds. If an early cut
-//! sounds worse by the planner's continuity and level checks, it can still
-//! layer the intro without skipping audio. Consecutive album cuts stay untouched.
+//! [`Mode::Auto`] keeps both source timelines. Use [`TrackView::with_album`]
+//! on both tracks to preserve consecutive album cuts. [`Mode::Continuous`]
+//! always preserves the join. [`Mode::AutoMix`] enables an early exit and
+//! intro skip within one duration on both sides. [`Mode::AutoMixRange`] accepts
+//! different bounds. Percentages are relative to each supplied PCM buffer.
+//! The search may exceed 30 seconds. [`Context::max_duration`] limits just
+//! the rendered transition, defaulting to eight seconds and capped at 30.
 //!
-//! # CPU and memory
+//! The DSP path estimates tempo, meter and phrase boundaries, compares beat
+//! patterns and harmony, and attenuates competing foreground sounds using
+//! stereo and spectral cues. It can bring a repeating incoming drum attack
+//! into a sparse final bar. Foreground estimates can include centered instruments.
+//! Host beat grids, vocal/drum stems and timed lyrics can guide planning.
 //!
-//! Each engine with loaded models caches the last head and tail, each at most
-//! 30 seconds. It checks PCM content before reusing predictions, even if the
-//! decoder writes new samples into an existing buffer. Changes to lyrics,
-//! supplied beats or stems are applied when computing the descriptors.
-//! Keep an [`Analyzed`] value to replan without scanning those samples again.
+//! [`Engine::set_min_score`] optionally requires a minimum quality score.
+//! [`Decision::score`] is a heuristic from 0 to 100, not a probability. A
+//! rejected mix keeps its score, chooses [`Strategy::Gapless`] with
+//! [`Reason::BelowThreshold`], and plays all of A followed by all of B.
+//! Without a threshold, normal selection and click repair are enabled.
 //!
-//! Inference shares a thread pool across engines. Its default size is one
-//! quarter of the available parallelism, rounded up and capped at four.
-//! Set `RTEN_NUM_THREADS` before the first inference to override this.
-//! Deadlines are cooperative. Schedule analysis off the audio thread and
-//! check [`Reason::Deadline`] before enqueuing the result.
+//! # Preparing ahead
+//!
+//! Use [`Engine::analyze_for`] with the intended mode for reusable analysis.
+//! [`Engine::analyze`] uses the default 30-second edges. When replanning with
+//! [`Engine::prepare_analyzed`], pass the current [`Context::committed_until`].
+//! The planner cannot reach outside the analyzed audio. Deadlines are
+//! cooperative. Check [`Reason::Deadline`] before enqueuing a result.
+//!
+//! Model-backed engines cache one head and tail, verifying the PCM before
+//! reuse. Longer search windows require more time and memory. Inference uses
+//! a shared thread pool with up to four workers by default. Set
+//! `RTEN_NUM_THREADS` before first inference to override it.
 //!
 //! # Cargo features
 //!
-//! - `ai` (default) enables Beat This! and the Spleeter vocal model. On first use, the default
+//! - `ai` enables Beat This! and Spleeter. With this feature, the default
 //!   engine checks `FLOWMIX_MODEL_DIR`, then `./models` in the working directory.
 //!   Without a configured directory or detected weights it uses signal analysis.
 //!   Invalid or incomplete configured models return an error. To require models,
@@ -78,13 +87,18 @@
 //!
 //! # Listening example
 //!
-//! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3 b.flac
-//! mix.wav --compare` writes AI, DSP and untouched-timeline previews. Put
-//! `mel_spectrogram.onnx`, `beat_this_small.onnx` and `vocals.onnx` in
-//! `models/` or set `FLOWMIX_MODEL_DIR`. For higher-accuracy standalone
-//! separation, `VocalSeparator::load` also takes `accompaniment.onnx`. Add
-//! `--automix 30` to search the last and first 30 seconds for a phrase cut.
-//! Use `--dsp` instead of `--compare` to run without weights.
+//! With FFmpeg on PATH, `cargo run --release --example transition -- a.mp3
+//! b.flac mix.wav --automix 45,25% --min-score 65` previews the selected
+//! edges with pure DSP. Use `--automix 30` for 30 seconds on both sides or
+//! `--automix 50%` for half of each track. A percentage below 100 requires
+//! counting decoded frames before retaining just the selected audio.
+//! Add `--max-duration 16` to allow longer transitions, such as 32 beats
+//! near 130 BPM, without changing the search bounds.
+//!
+//! Add `--features ai` before `--` and `--compare` after it to write AI,
+//! DSP and original-join versions. Put `mel_spectrogram.onnx`,
+//! `beat_this_small.onnx` and `vocals.onnx` in `models/` or set
+//! `FLOWMIX_MODEL_DIR`. The example uses the low-memory vocal model.
 
 mod analysis;
 mod audio;
@@ -103,7 +117,7 @@ mod separation;
 #[cfg(feature = "neural-beats")]
 pub use analysis::NeuralBeats;
 pub use analysis::{Analyzed, Boundary, Rhythm, Summary};
-pub use audio::{AlbumTrack, Beat, Context, Format, Mode, TrackView};
+pub use audio::{AlbumTrack, Beat, Context, Format, Mode, SearchWindow, TrackView};
 pub use engine::Engine;
 pub use error::Error;
 pub use playback::{Decision, Playback, Prepared, Reason, SourcePosition, Splice, Strategy};

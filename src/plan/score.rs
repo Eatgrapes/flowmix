@@ -1,17 +1,28 @@
 use super::Pair;
 use crate::{Strategy, analysis::Block, playback::Timeline};
 
+// Dot product of tonal centroids (fifths, minor and major thirds) for two
+// unit-sum chromagrams. Fold the symmetric interval classes to avoid trig.
+pub(super) fn affinity(a: &[f32; 12], b: &[f32; 12]) -> f32 {
+    let mut value = 0.0;
+    for (i, x) in a.iter().enumerate() {
+        let pair = |d: usize| b[(i + d) % 12] + b[(i + 12 - d) % 12];
+        value += x
+            * (b[i] - 0.44046 * pair(1) - 0.27778 * pair(2)
+                + 0.11111 * pair(3)
+                + 0.16667 * pair(4)
+                + 0.32934 * pair(5)
+                - 0.77778 * b[(i + 6) % 12]);
+    }
+    value
+}
+
 fn clash(a: Block, b: Block) -> f32 {
-    if a.tonality.min(b.tonality) < 0.08 {
+    let support = a.tonality.min(b.tonality);
+    if support < 0.08 {
         return 0.0;
     }
-    let mut dissonance = 0.0;
-    for (i, weight) in a.chroma.iter().enumerate() {
-        dissonance += weight
-            * (b.chroma[(i + 1) % 12] + b.chroma[(i + 11) % 12] + 0.6 * b.chroma[(i + 6) % 12]
-                - 0.7 * b.chroma[i]);
-    }
-    (dissonance * 3.0).clamp(0.0, 1.0) * a.tonality.min(b.tonality)
+    (-3.0 * affinity(&a.chroma, &b.chroma)).clamp(0.0, 1.0) * support
 }
 
 pub(super) fn overlap(

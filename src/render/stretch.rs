@@ -60,12 +60,17 @@ pub(super) fn warp(
     track: TrackView<'_>,
     clock: &Clock,
     reverse: bool,
+    percussive: bool,
     result: &mut Vec<f32>,
     context: Context,
 ) -> bool {
     let channels = track.format.channels();
     let mut stretch = Stretch::with_seed(1);
-    stretch.preset_default(channels, track.format.sample_rate() as f32, false);
+    if percussive {
+        stretch.configure(channels, track.format.ms(64), track.format.ms(16), false);
+    } else {
+        stretch.preset_default(channels, track.format.sample_rate() as f32, false);
+    }
     if context.expired() {
         return false;
     }

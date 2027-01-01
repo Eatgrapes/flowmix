@@ -1,6 +1,7 @@
 mod bridge;
 mod check;
 mod gain;
+mod phrase;
 mod stems;
 #[cfg(feature = "stretch")]
 mod stretch;
@@ -13,6 +14,8 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct Renderer {
+    pub(crate) min_score: Option<f32>,
+    phrase: phrase::Mixer,
     scratch: Vec<f32>,
     #[cfg(feature = "stretch")]
     left: Vec<f32>,
@@ -24,9 +27,12 @@ impl Renderer {
     pub fn choose(&mut self, pair: Pair<'_>, context: Context) -> Result<Prepared, Error> {
         let format = pair.a.track.format;
         let end = pair.a.track.end();
+        if pair.limit < format.ms(10) {
+            return Ok(Prepared::direct(format, end, Reason::NoRoom));
+        }
         let mut winner = Prepared::direct(format, end, pair.baseline());
         let reference = check::Reference::new(&pair);
-        let mut best = 0.095;
+        let mut best = f32::NEG_INFINITY;
         let mut evaluated = 0;
         for plan in pair.candidates() {
             if (plan.strategy == Strategy::StemBlend
@@ -50,9 +56,13 @@ impl Renderer {
             let score = reference.evaluate(&pair, &plan, &self.scratch);
             if score > best {
                 best = score;
+                if score <= 0.095 {
+                    continue;
+                }
                 let decision = Decision {
                     strategy: plan.strategy,
                     reason: plan.reason(),
+                    score: None,
                     evaluated,
                     true_peak: Some(true_peak),
                     bass_swap: plan.bass_swap,
@@ -63,9 +73,15 @@ impl Renderer {
                 winner.decision = decision;
             }
         }
-        if winner.audio.is_empty() && !context.expired() {
+        let score = best.is_finite().then(|| check::points(best));
+        if let Some(minimum) = self.min_score {
+            if score.is_none_or(|value| value < minimum) {
+                winner = Prepared::direct(format, end, Reason::BelowThreshold);
+            }
+        } else if winner.audio.is_empty() && !context.expired() {
             bridge::declick(&pair, &mut winner)?;
         }
+        winner.decision.score = score;
         if context.expired() {
             winner = Prepared::direct(format, end, Reason::Deadline);
         }
@@ -90,26 +106,49 @@ impl Renderer {
             bridge::render(pair, plan, &mut self.scratch);
             return !context.expired();
         }
-        let level = pair.a.info.short_term - pair.b.info.short_term;
+        let from = a.frames() - plan.time.extent_a();
+        let c = format.channels();
+        let range_a = from * c..(a.frames() - plan.time.trim_a) * c;
+        let range_b = plan.time.trim_b * c..plan.time.resume_b() * c;
+        let left = &a.samples[range_a.clone()];
+        let right = &b.samples[range_b.clone()];
         #[cfg(feature = "stretch")]
-        if plan.time.a.warp.is_some() {
-            if !stretch::warp(a, &plan.time.a, false, &mut self.left, context)
-                || !stretch::warp(b, &plan.time.b, true, &mut self.right, context)
+        let (left, right) = if plan.time.a.warp.is_some() {
+            let a = a.window(0..a.frames() - plan.time.trim_a);
+            let b = b.window(plan.time.trim_b..b.frames());
+            let [drums_a, drums_b] = match &plan.layer {
+                Layer::Phrase(blend) => blend.percussive,
+                _ => [false; 2],
+            };
+            if !stretch::warp(a, &plan.time.a, false, drums_a, &mut self.left, context)
+                || !stretch::warp(b, &plan.time.b, true, drums_b, &mut self.right, context)
             {
                 return false;
             }
-            gain::mix(
-                &self.left,
-                &self.right,
-                &mut self.scratch,
+            (self.left.as_slice(), self.right.as_slice())
+        } else {
+            (left, right)
+        };
+        if let Layer::Phrase(blend) = &plan.layer {
+            // A separated source remains phase-aligned only on a linear clock.
+            let stems = if plan.time.a.warp.is_none() {
+                [
+                    pair.a.vocals().map(|x| &x[range_a]),
+                    pair.b.vocals().map(|x| &x[range_b]),
+                ]
+            } else {
+                [None, None]
+            };
+            return self.phrase.mix(
+                [left, right],
+                stems,
                 format,
-                plan,
-                level,
+                blend,
+                &mut self.scratch,
+                context,
             );
-            return !context.expired();
         }
-        let left = &a.samples[a.samples.len() - samples..];
-        let right = &b.samples[..samples];
+        let level = pair.a.info.short_term - pair.b.info.short_term;
         gain::mix(left, right, &mut self.scratch, format, plan, level);
         !context.expired()
     }
@@ -150,6 +189,7 @@ impl Renderer {
             decision: Decision {
                 strategy: Strategy::Skip,
                 reason: Reason::UserSkip,
+                score: None,
                 evaluated: 1,
                 true_peak: Some(peak),
                 bass_swap: false,

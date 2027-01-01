@@ -1,14 +1,16 @@
 mod beat;
+pub(crate) mod phrase;
 mod score;
 pub(crate) mod stems;
 
-use crate::{Analyzed, Context, Mode, Reason, Strategy, playback::Timeline};
+use crate::{Analyzed, Context, Reason, Strategy, playback::Timeline};
 use std::ops::Range;
 
 pub(crate) enum Layer {
     None,
     Drum(Range<usize>),
     Stems(stems::Blend),
+    Phrase(phrase::Blend),
 }
 
 pub(crate) struct Candidate {
@@ -41,22 +43,32 @@ pub(crate) struct Pair<'a> {
     pub a: &'a Analyzed<'a>,
     pub b: &'a Analyzed<'a>,
     pub available_a: usize,
+    pub available_b: usize,
     pub limit: usize,
-    pub window: usize,
+    pub allow_cut: bool,
 }
 
 impl<'a> Pair<'a> {
     pub fn new(a: &'a Analyzed<'a>, b: &'a Analyzed<'a>, context: Context) -> Self {
-        let available_a = (a.track.end() - context.committed_until.max(a.track.start)) as usize;
+        let available = |edge: &Analyzed<'_>| {
+            let n = edge.track.frames();
+            context.mode.search(edge.side).map_or(n, |window| {
+                window.frames(edge.track.format, edge.source_frames).min(n)
+            })
+        };
+        let available_a =
+            available(a).min((a.track.end() - context.committed_until.max(a.track.start)) as usize);
+        let available_b = available(b);
         Self {
             a,
             b,
             available_a,
-            limit: context.limit(a.track.format),
-            window: match context.mode {
-                Mode::AutoMix { window } => a.track.format.boundary_frames(window),
-                _ => 0,
-            },
+            available_b,
+            limit: context
+                .limit(a.track.format)
+                .min(available_a)
+                .min(available_b),
+            allow_cut: context.mode.search(a.side).is_some(),
         }
     }
 
@@ -75,8 +87,7 @@ impl<'a> Pair<'a> {
         if frames < format.ms(10)
             || frames > self.limit
             || time.extent_a() > self.available_a
-            || time.resume_b() > self.b.track.frames()
-            || (self.window > 0 && time.extent_a().max(time.resume_b()) > self.window)
+            || time.resume_b() > self.available_b
         {
             return None;
         }
@@ -127,7 +138,7 @@ impl<'a> Pair<'a> {
     pub fn candidates(&self) -> Vec<Candidate> {
         let f = self.a.track.format;
         let mut result = Vec::with_capacity(5);
-        let room = self.available_a.min(self.b.track.frames()).min(self.limit);
+        let room = self.limit;
         if room < f.ms(10)
             || self.a.info.quiet_frames == self.a.track.frames()
             || self.b.info.quiet_frames == self.b.track.frames()
@@ -139,6 +150,8 @@ impl<'a> Pair<'a> {
         if let Some((blend, intro)) = stems::plan(self) {
             result.push(blend);
             fallback = intro;
+        } else if self.a.vocals().is_none() || self.b.vocals().is_none() {
+            phrase::candidates(self, &mut result);
         }
         if let Some(aligned) = beat::aligned(self).or_else(|| beat::handoff(self, room)) {
             result.push(aligned);
@@ -189,6 +202,9 @@ impl<'a> Pair<'a> {
         result.truncate(3);
         // Keep a full-timeline blend available if the early cut loses after rendering.
         result.extend(fallback);
+        result.retain(|plan| {
+            plan.time.extent_a() <= self.available_a && plan.time.resume_b() <= self.available_b
+        });
         result
     }
 

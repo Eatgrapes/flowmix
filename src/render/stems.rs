@@ -139,7 +139,7 @@ pub(super) fn render(pair: &Pair<'_>, plan: &Candidate, blend: &Blend, output: &
 
 // Use the same gain for both channels. Attack in advance of a transient and
 // release across adjacent beats, leaving final intersample checks to the meter.
-fn limit_transients(pcm: &mut [f32], channels: usize, hop: usize) {
+pub(super) fn limit_transients(pcm: &mut [f32], channels: usize, hop: usize) {
     let width = channels * hop;
     let mut gains = vec![1.0f32; pcm.len().div_ceil(width) + 1];
     for (i, block) in pcm.chunks(width).enumerate() {

@@ -37,12 +37,19 @@ pub(super) fn mark(
             let neighborhood = &blocks[i.saturating_sub(6)..(i + 7).min(blocks.len())];
             let energy =
                 neighborhood.iter().map(|b| b.voice).sum::<f32>() / neighborhood.len() as f32;
-            let variation =
-                neighborhood.iter().map(|b| b.flux).sum::<f32>() / neighborhood.len() as f32;
-            smoothed.push((energy * (variation * 16.0).min(1.0) * 1.6).min(1.0));
+            let sustained = neighborhood
+                .iter()
+                .filter(|b| b.voice > 0.20 && b.rms > floor)
+                .count();
+            let support = (sustained as f32 / (neighborhood.len() as f32 * 0.65)).min(1.0);
+            smoothed.push(((energy - 0.10) * 2.35 * support).clamp(0.0, 1.0));
         }
         for (block, voice) in blocks.iter_mut().zip(smoothed) {
             block.voice = if block.rms <= floor { 0.0 } else { voice };
+            block.vocal_rms = block.rms * block.voice * 0.75;
+            block.backing_rms = (block.rms.powi(2) - block.vocal_rms.powi(2))
+                .max(0.0)
+                .sqrt();
         }
     }
     for (i, block) in blocks.iter().enumerate() {

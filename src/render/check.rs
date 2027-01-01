@@ -5,6 +5,10 @@ use crate::{
 };
 use ebur128::{EbuR128, Mode};
 
+pub(super) fn points(score: f32) -> f32 {
+    (100.0 * score / 1.15).clamp(0.0, 100.0)
+}
+
 fn peak(format: Format, before: &[f32], audio: &[f32], after: &[f32]) -> Result<f32, Error> {
     let channels = format.channels() as u32;
     let mut meter = EbuR128::new(channels, format.sample_rate(), Mode::TRUE_PEAK)?;
@@ -118,7 +122,7 @@ impl Reference {
         let channels = format.channels();
         let width = format.ms(30) * channels;
         let mut penalty = 0.0f32;
-        let mut prior = None;
+        let mut prior: Option<(f32, f32, f32)> = None;
         let mut worst = 0.0f32;
         let mut gaps = 0usize;
         let mut active = 0usize;
@@ -126,25 +130,38 @@ impl Reference {
             let energy = mean_square(chunk);
             let frame = (i * width + chunk.len() / 2) / channels;
             let frame = frame.min(plan.time.frames() - 1);
-            if let Some(last) = prior {
-                worst = worst.max(difference_db(last, energy).min(24.0));
-            }
-            prior = Some(energy);
             if let (Some(x), Some(y)) = (plan.time.a.position(frame), plan.time.b.position(frame)) {
-                let frame_a = pair.a.edge(plan.time.extent_a() - x - 1);
-                let frame_b = pair.b.edge(plan.time.trim_b + y);
-                let quiet = frame_a.rms.min(frame_b.rms);
-                let target_b = match &plan.layer {
-                    Layer::Stems(layer) => frame_b.rms * layer.gain.max(1.0),
-                    _ => frame_b.rms,
+                let energy_at = |pcm: &[f32], source: usize| {
+                    let start =
+                        (source * channels).saturating_sub(chunk.len() / 2 / channels * channels);
+                    mean_square(&pcm[start..(start + chunk.len()).min(pcm.len())])
                 };
-                let loud = frame_a.rms.max(target_b);
-                if quiet > 0.001 {
+                let pa = energy_at(
+                    pair.a.track.samples,
+                    pair.a.track.frames() - plan.time.extent_a() + x,
+                );
+                let pb = energy_at(pair.b.track.samples, plan.time.trim_b + y);
+                let quiet = pa.min(pb);
+                let target_b = match &plan.layer {
+                    Layer::Stems(layer) => pb * layer.gain.max(1.0).powi(2),
+                    Layer::Phrase(layer) => pb * layer.gain.max(1.0).powi(2),
+                    _ => pb,
+                };
+                let loud = pa.max(target_b);
+                if let Some((last, prev_a, prev_b)) = prior
+                    && energy.max(last) > 1e-6
+                {
+                    let original = difference_db(pa, prev_a).max(difference_db(pb, prev_b));
+                    let excess = difference_db(last, energy) - original;
+                    worst = worst.max(excess.min(24.0));
+                }
+                prior = Some((energy, pa, pb));
+                if quiet > 1e-6 {
                     active += 1;
-                    if energy < quiet * quiet * 0.12 {
+                    if energy < quiet * 0.12 {
                         gaps += 1;
                     }
-                    if energy > loud * loud * 3.5 {
+                    if energy > loud * 3.5 {
                         penalty += 0.015;
                     }
                 }
@@ -152,6 +169,13 @@ impl Reference {
         }
         if active > 0 {
             penalty += 1.5 * gaps as f32 / active as f32;
+        }
+        if let Layer::Phrase(blend) = &plan.layer {
+            let beats = &blend.beats;
+            let end = beats.len() - 1;
+            let last = mean_square(&audio[beats[end - 1] * channels..beats[end] * channels]);
+            let step = difference_db(last, blend.arrival_rms.powi(2));
+            penalty += (step - 2.0).clamp(0.0, 12.0) * 0.018;
         }
         self.score(plan, worst, penalty)
     }

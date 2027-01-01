@@ -1,6 +1,6 @@
 mod attention;
 
-use super::stereo_mix;
+use super::stereo_polarity;
 use crate::{Beat, Error, TrackView};
 use anyhow::{Context, ensure};
 use beat_this::{BeatThis, Model, Tensor};
@@ -119,14 +119,13 @@ impl NeuralBeats {
         if track.frames() < track.format.ms(1000) {
             return Ok(Vec::new());
         }
-        let mono = (track.format.channels() == 1).then_some(track.samples);
-        self.infer(track, mono, crate::Context::default())
+        self.infer(track, stereo_polarity(track), crate::Context::default())
     }
 
     pub(super) fn infer(
         &mut self,
         track: TrackView<'_>,
-        mono: Option<&[f32]>,
+        sign: f32,
         context: crate::Context,
     ) -> Result<Vec<Beat>, Error> {
         let rate = track.format.sample_rate();
@@ -138,10 +137,15 @@ impl NeuralBeats {
             track.frames() > single + 2 && track.frames() <= track.format.ms(30_000);
         predictor.context = context;
         let mut stream = self.model.stream(rate)?;
-        if let Some(mono) = mono {
-            stream.push(mono)?;
+        if track.format.channels() == 1 {
+            stream.push(track.samples)?;
         } else {
-            let mut samples = stereo_mix(track.samples);
+            let mut samples = track
+                .samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[l, r]| (l + sign * r) * 0.5);
             while samples.len() > 0 {
                 self.mono.clear();
                 self.mono.extend(samples.by_ref().take(8192));

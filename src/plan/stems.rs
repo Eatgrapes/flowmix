@@ -54,7 +54,7 @@ pub(super) fn plan(pair: &Pair<'_>) -> Option<(Candidate, Option<Candidate>)> {
         bar: beat * meter,
     };
     let intro = grid.intro(pair);
-    if pair.window > 0
+    if pair.allow_cut
         && let Some(cut) = grid.cut(pair)
     {
         return Some((cut, intro));
@@ -174,11 +174,7 @@ impl Grid<'_> {
         for bars in [4, 2] {
             let lead = bars * self.bar;
             let len = lead + rest;
-            if len > room
-                || pickup >= lead
-                || pickup + lead > b.track.frames()
-                || (pair.window > 0 && pickup + lead > pair.window)
-            {
+            if len > room || pickup >= lead || pickup + lead > pair.available_b {
                 continue;
             }
             let from = a.track.frames() - len;
@@ -205,8 +201,8 @@ impl Grid<'_> {
 
     fn cut(&self, pair: &Pair<'_>) -> Option<Candidate> {
         let (a, b) = (pair.a, pair.b);
-        let left = a.track.frames() - pair.window.min(pair.available_a);
-        let right = b.track.frames().min(pair.window);
+        let left = a.track.frames() - pair.available_a;
+        let right = pair.available_b;
         let post = 2 * self.beat;
         let mut best: Option<(f32, Candidate)> = None;
         for bars in [4, 2, 1] {
@@ -243,8 +239,8 @@ impl Grid<'_> {
                     let lift = (level(next, |x| x.rms) / level(incoming, |x| x.rms).max(1e-5)
                         - 0.8)
                         .clamp(0.0, 1.0);
-                    let trim =
-                        (a.track.frames() - exit - post + entry - lead) as f32 / pair.window as f32;
+                    let trim = (a.track.frames() - exit - post) as f32 / pair.available_a as f32
+                        + (entry - lead) as f32 / right as f32;
                     let harmony = similarity(outgoing, incoming);
                     let quality = 0.29 * space
                         + 0.18 * onset
