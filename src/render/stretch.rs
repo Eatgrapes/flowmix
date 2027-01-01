@@ -1,4 +1,5 @@
-use crate::{Context, TrackView, playback::Clock};
+use super::gain;
+use crate::{Context, Format, TrackView, analysis::mean_square, playback::Clock};
 use audio_stretch::{AudioInput, AudioOutput, Stretch};
 
 // Address preroll, zero padding and reverse playback without copying the source.
@@ -142,5 +143,64 @@ pub(super) fn warp(
             output.set_sample(ch, i, dry + wet * (output.read(ch, i) - dry));
         }
     }
+    if percussive {
+        let samples = clock.consumed * channels;
+        let dry = if reverse {
+            &track.samples[..samples]
+        } else {
+            &track.samples[track.samples.len() - samples..]
+        };
+        restore_attacks(dry, result, clock, track.format);
+    }
     true
+}
+
+// Keep isolated drum attacks at their original speed on the warped grid.
+// Find low-error joins in the sustain on either side, away from the attack.
+fn restore_attacks(dry: &[f32], wet: &mut [f32], clock: &Clock, f: Format) {
+    let Some(warp) = &clock.warp else { return };
+    let c = f.channels();
+    let before = f.ms(70);
+    let after = f.ms(110);
+    let width = f.ms(16) * c;
+    let guard = (before - f.ms(12)) * c;
+    let decay = (before + f.ms(45)) * c;
+    for &beat in &warp.beats {
+        let from = warp.lead + beat;
+        let to = clock.output_at(from);
+        if from.min(to) < before || from + after > clock.consumed || to + after > clock.length {
+            continue;
+        }
+        let x = &dry[(from - before) * c..(from + after) * c];
+        let y = &mut wet[(to - before) * c..(to + after) * c];
+        let hit = mean_square(&x[before * c..decay]);
+        let bed = mean_square(&x[..guard]).max(mean_square(&x[decay..]));
+        if hit < (4.0 * bed).max(1e-6) {
+            continue;
+        }
+        let join = |range: std::ops::RangeInclusive<usize>| {
+            let mut best = (f32::INFINITY, 0);
+            for start in range.step_by(f.ms(3) * c) {
+                let error = x[start..start + width]
+                    .iter()
+                    .zip(&y[start..])
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>();
+                if error < best.0 {
+                    best = (error, start);
+                }
+            }
+            best.1
+        };
+        let left = join(0..=guard - width);
+        let right = join(decay..=x.len() - width);
+        gain::join(&x[left..left + width], &mut y[left..left + width], c, true);
+        y[left + width..right].copy_from_slice(&x[left + width..right]);
+        gain::join(
+            &x[right..right + width],
+            &mut y[right..right + width],
+            c,
+            false,
+        );
+    }
 }

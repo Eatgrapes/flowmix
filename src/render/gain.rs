@@ -47,6 +47,21 @@ impl Stats {
     }
 }
 
+#[cfg(feature = "stretch")]
+pub(super) fn join(dry: &[f32], wet: &mut [f32], channels: usize, enter: bool) {
+    let mut stats = Stats::default();
+    stats.slide(dry, wet, 0..dry.len());
+    let last = dry.len() / channels - 1;
+    for (i, frame) in wet.chunks_exact_mut(channels).enumerate() {
+        let t = if enter { i } else { last - i };
+        let (a, b) = (FRAC_PI_2 * smooth(t as f32 / last as f32)).sin_cos();
+        let gain = stats.correction(a, b);
+        for (ch, sample) in frame.iter_mut().enumerate() {
+            *sample = gain * (a * dry[i * channels + ch] + b * *sample);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Envelope {
     from: usize,
