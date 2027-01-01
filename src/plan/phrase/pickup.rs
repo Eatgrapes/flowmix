@@ -7,8 +7,8 @@ pub(crate) struct Pickup {
     pub samples: Vec<f32>,
 }
 
-// Borrow only a repeating low-frequency attack. A vocal or isolated bass
-// note without a matching waveform on a later bar cannot seed a pickup.
+// Borrow only a verified repeating low-frequency part. A single attack is
+// enough for a pickup, but extending it needs a match over the whole gap.
 pub(super) fn find(
     pair: &Pair<'_>,
     choice: &Match,
@@ -30,41 +30,68 @@ pub(super) fn find(
     let track = pair.b.track;
     let beats = pair.b.info.rhythm.as_ref()?.beats();
     let lead = track.format.ms(22);
-    let len = track.format.ms(235);
+    let hit = track.format.ms(235);
     let at = (beats[j - meter].frame as usize).checked_sub(time.trim_b)?;
     let start = time.b.output_at(at).checked_sub(lead)?;
-    if start + len > time.frames() {
+    if start + hit > time.frames() {
         return None;
+    }
+    let mut len = hit;
+    if time.b.warp.is_none() {
+        let end = beats[j].frame as usize - time.trim_b;
+        let threshold = power(arrival) * 0.12;
+        let filled = |&frame: &usize| {
+            let a = pair.a.edge(time.extent_a() - frame - 1);
+            let b = pair.b.edge(time.trim_b + frame);
+            a.rms * a.rms * a.bass + b.rms * b.rms * b.bass > threshold
+        };
+        let stop = (start + hit..end)
+            .step_by(pair.a.hop)
+            .find(filled)
+            .unwrap_or(end);
+        len = (stop - start).max(hit);
     }
     let attack = |index: usize| {
         let frame = beats.get(index)?.frame as usize;
         let from = frame.checked_sub(lead)?;
-        (from + len <= pair.available_b).then(|| isolate(track.window(from..from + len)))
+        let available = pair.available_b.checked_sub(from)?.min(len);
+        (available >= hit).then(|| isolate(track.window(from..from + available)))
     };
     let mut samples = attack(j)?;
-    let repeated = [1, 2, 4]
-        .into_iter()
-        .filter_map(|n| attack(j + n * meter))
-        .any(|other| {
-            let mut dot = 0.0;
-            let mut a = 0.0;
-            let mut b = 0.0;
-            for (&x, y) in samples.iter().zip(other) {
-                dot += x * y;
-                a += x * x;
-                b += y * y;
+    let mut verified = 0;
+    for other in [1, 2, 4].into_iter().filter_map(|n| attack(j + n * meter)) {
+        if repeats(&samples[..hit], &other[..hit]) {
+            verified = hit;
+            if samples.len() > hit
+                && other.len() == samples.len()
+                && repeats(&samples[hit..], &other[hit..])
+            {
+                verified = samples.len();
+                break;
             }
-            dot > 0.72 * (a * b).sqrt() && a.min(b) > a.max(b) * 0.25
-        });
-    if !repeated {
+        }
+    }
+    if verified == 0 {
         return None;
     }
+    samples.truncate(verified);
+    let release = 0.64 * hit as f32;
     for (i, x) in samples.iter_mut().enumerate() {
         let rise = (i as f32 / lead as f32).min(1.0);
-        let fade = ((len - 1 - i) as f32 / (0.64 * len as f32)).min(1.0);
-        *x *= 0.64 * rise * fade * fade * (3.0 - 2.0 * fade);
+        let fade = ((verified - 1 - i) as f32 / release).min(1.0);
+        *x *= 0.75 * rise * fade * fade * (3.0 - 2.0 * fade);
     }
     Some(Pickup { start, samples })
+}
+
+fn repeats(samples: &[f32], other: &[f32]) -> bool {
+    let (mut dot, mut a, mut b) = (0.0, 0.0, 0.0);
+    for (&x, &y) in samples.iter().zip(other) {
+        dot += x * y;
+        a += x * x;
+        b += y * y;
+    }
+    dot > 0.72 * (a * b).sqrt() && a.min(b) > a.max(b) * 0.25
 }
 
 fn isolate(track: TrackView<'_>) -> Vec<f32> {

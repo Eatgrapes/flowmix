@@ -3,7 +3,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex, num_complex::Complex
 use std::{f32::consts::TAU, sync::Arc};
 
 pub(super) struct Mask {
-    pub rate: u32,
+    pub format: Format,
     forward: Arc<dyn RealToComplex<f32>>,
     inverse: Arc<dyn ComplexToReal<f32>>,
     window: Vec<f32>,
@@ -12,8 +12,6 @@ pub(super) struct Mask {
     bins: Vec<Complex32>,
     scratch: Vec<Complex32>,
     mid: Vec<Complex32>,
-    power: Vec<f32>,
-    side: Vec<f32>,
 }
 
 fn median(mut x: [f32; 5]) -> f32 {
@@ -26,7 +24,8 @@ fn median(mut x: [f32; 5]) -> f32 {
 }
 
 impl Mask {
-    pub fn new(rate: u32) -> Self {
+    pub fn new(format: Format) -> Self {
+        let rate = format.sample_rate();
         let size = (rate as usize * 36 / 1000).next_power_of_two();
         let mut planner = RealFftPlanner::new();
         let forward = planner.plan_fft_forward(size);
@@ -41,7 +40,7 @@ impl Mask {
             })
             .collect();
         Self {
-            rate,
+            format,
             forward,
             inverse,
             window: (0..size)
@@ -52,8 +51,6 @@ impl Mask {
             bins: vec![Complex32::default(); size / 2 + 1],
             scratch,
             mid: Vec::new(),
-            power: Vec::new(),
-            side: Vec::new(),
         }
     }
 
@@ -62,21 +59,21 @@ impl Mask {
     pub fn extract(
         &mut self,
         pcm: &[f32],
-        format: Format,
         plan: &Blend,
         out: &mut Vec<f32>,
+        workspace: &mut Vec<f32>,
         focus: f32,
         context: Context,
     ) -> bool {
-        let channels = format.channels();
+        let channels = self.format.channels();
         let frames = pcm.len() / channels;
         let size = self.samples.len();
         let hop = size / 4;
         let steps = frames.div_ceil(hop) + 3;
         let bins = self.band.len();
         self.mid.resize(steps * bins, Complex32::default());
-        self.power.resize(steps * bins, 0.0);
-        self.side.resize(steps * bins, 0.0);
+        workspace.resize((steps * bins * channels).max(pcm.len()), 0.0);
+        let (power, side) = workspace.split_at_mut(steps * bins);
         for step in 0..steps {
             if step % 32 == 0 && context.expired() {
                 return false;
@@ -110,12 +107,8 @@ impl Mask {
                 if part == 0 {
                     self.mid[base..base + bins].copy_from_slice(&self.bins[..bins]);
                 }
-                let power = if part == 0 {
-                    &mut self.power
-                } else {
-                    &mut self.side
-                };
-                for (x, bin) in power[base..base + bins].iter_mut().zip(&self.bins) {
+                let dest = if part == 0 { &mut *power } else { &mut *side };
+                for (x, bin) in dest[base..base + bins].iter_mut().zip(&self.bins) {
                     *x = bin.norm_sqr();
                 }
             }
@@ -127,7 +120,7 @@ impl Mask {
                 return false;
             }
             self.bins.fill(Complex32::default());
-            let row = |time: usize| &self.power[time * bins..(time + 1) * bins];
+            let row = |time: usize| &power[time * bins..(time + 1) * bins];
             let p = row(t);
             let neighbors = [
                 row(t.saturating_sub(2)),
@@ -142,12 +135,12 @@ impl Mask {
             };
             let prev_bar = other_bar(-1);
             let next_bar = other_bar(1);
-            let side = &self.side[t * bins..(t + 1) * bins];
+            let spread = (channels == 2).then(|| &side[t * bins..(t + 1) * bins]);
             for k in 2..bins - 2 {
                 let local = p[k - 1] + 2.0 * p[k] + p[k + 1];
-                let center = if channels == 2 {
-                    let spread = side[k - 1] + 2.0 * side[k] + side[k + 1];
-                    let coherence = local / (local + (2.6 - 1.3 * focus) * spread + 1e-10);
+                let center = if let Some(side) = spread {
+                    let width = side[k - 1] + 2.0 * side[k] + side[k + 1];
+                    let coherence = local / (local + (2.6 - 1.3 * focus) * width + 1e-10);
                     coherence * (focus + (1.0 - focus) * coherence)
                 } else {
                     0.70
@@ -164,7 +157,8 @@ impl Mask {
                     _ => 0.0,
                 };
                 let bed = (repeated / (p[k] + 1e-10)).min(1.0);
-                let gain = self.band[k] * center * (0.18 + 0.82 * harmonic) * (1.0 - 0.32 * bed);
+                let mask = center * (0.18 + 0.82 * harmonic) * (1.0 - 0.32 * bed);
+                let gain = self.band[k] * (mask + focus * mask * (1.0 - mask));
                 self.bins[k] = self.mid[t * bins + k] * gain;
             }
             self.inverse

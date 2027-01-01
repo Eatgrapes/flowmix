@@ -10,6 +10,7 @@ pub(crate) struct Blend {
     #[cfg(feature = "stretch")]
     pub percussive: [bool; 2],
     pub bar: usize,
+    pub bass_at: usize,
     pub gain: f32,
     pub arrival_rms: f32,
     pub conflicts: Vec<usize>,
@@ -173,10 +174,34 @@ pub(super) fn candidates(pair: &Pair<'_>, result: &mut Vec<Candidate>) {
         }
         let ga = &a.beats()[i - n..=i];
         let gb = &b.beats()[j - n..=j];
+        let x = &left[i - n..i];
+        let y = &right[j - n..j];
+        let bass_beat = cues::bass_entry(y, meter).unwrap_or(n);
         let tail = (pair.a.track.end() - ga[n].frame) as usize;
         let entry = gb[n].frame as usize;
         let (start, post) = if pair.allow_cut {
-            (0, tail.min(pair.available_b - entry).min(f.ms(260)))
+            let from_a = (pair.a.track.end() - ga[0].frame) as usize;
+            let from_b = gb[0].frame as usize;
+            let longest = (from_a - tail).max(entry - from_b);
+            let spare = pair.limit.saturating_sub(longest);
+            let room = tail.min(pair.available_b - entry);
+            let release = room.min(f.ms(260));
+            // Open the crossover before the first transient, inside both search windows.
+            let lead = if bass_beat == 0 {
+                f.ms(85)
+                    .min(from_b)
+                    .min(pair.available_a - from_a)
+                    .min(spare.saturating_sub(release))
+            } else {
+                0
+            };
+            let settle = room.min(spare.saturating_sub(lead)).min(2 * beat);
+            let post = if x[n - 1].rms > 1.15 * right[j].rms && settle >= f.ms(500) {
+                settle
+            } else {
+                release
+            };
+            (lead, post)
         } else {
             (gb[0].frame as usize, tail)
         };
@@ -200,13 +225,12 @@ pub(super) fn candidates(pair: &Pair<'_>, result: &mut Vec<Candidate>) {
         if beats.windows(2).any(|pair| pair[0] >= pair[1]) {
             continue;
         }
-        let x = &left[i - n..i];
-        let y = &right[j - n..j];
         let conflicts = cues::conflicts(x, y, meter, &beats, f);
         #[cfg(feature = "stretch")]
         let percussive =
             [x, y].map(|part| part.iter().filter(|p| p.attack > 0.32).count() * 2 >= n);
         let blend = Blend {
+            bass_at: beats[bass_beat],
             beats,
             #[cfg(feature = "stretch")]
             percussive,
@@ -214,7 +238,11 @@ pub(super) fn candidates(pair: &Pair<'_>, result: &mut Vec<Candidate>) {
             gain: choice.gain,
             arrival_rms: right[j].rms,
             conflicts,
-            pickup: pickup::find(pair, &choice, meter, &time, &left, &right),
+            pickup: if bass_beat == n {
+                pickup::find(pair, &choice, meter, &time, &left, &right)
+            } else {
+                None
+            },
         };
         result.push(Candidate {
             strategy: if pair.allow_cut {

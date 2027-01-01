@@ -41,7 +41,7 @@ impl Renderer {
             {
                 continue;
             }
-            if context.expired() || !self.render(&pair, &plan, context) {
+            if context.expired() || !self.render(&pair, &plan, context)? {
                 break;
             }
             evaluated += 1;
@@ -89,7 +89,12 @@ impl Renderer {
         Ok(winner)
     }
 
-    fn render(&mut self, pair: &Pair<'_>, plan: &Candidate, context: Context) -> bool {
+    fn render(
+        &mut self,
+        pair: &Pair<'_>,
+        plan: &Candidate,
+        context: Context,
+    ) -> Result<bool, Error> {
         let a = pair.a.track;
         let b = pair.b.track;
         let format = a.format;
@@ -97,14 +102,14 @@ impl Renderer {
         self.scratch.resize(samples, 0.0);
         if let Layer::Stems(blend) = &plan.layer {
             stems::render(pair, plan, blend, &mut self.scratch);
-            return !context.expired();
+            return Ok(!context.expired());
         }
         if matches!(
             plan.strategy,
             Strategy::ReverbTail | Strategy::PercussionFill
         ) {
             bridge::render(pair, plan, &mut self.scratch);
-            return !context.expired();
+            return Ok(!context.expired());
         }
         let from = a.frames() - plan.time.extent_a();
         let c = format.channels();
@@ -123,7 +128,7 @@ impl Renderer {
             if !stretch::warp(a, &plan.time.a, false, drums_a, &mut self.left, context)
                 || !stretch::warp(b, &plan.time.b, true, drums_b, &mut self.right, context)
             {
-                return false;
+                return Ok(false);
             }
             (self.left.as_slice(), self.right.as_slice())
         } else {
@@ -150,7 +155,7 @@ impl Renderer {
         }
         let level = pair.a.info.short_term - pair.b.info.short_term;
         gain::mix(left, right, &mut self.scratch, format, plan, level);
-        !context.expired()
+        Ok(!context.expired())
     }
 
     pub fn skip(a: TrackView<'_>, b: TrackView<'_>, context: Context) -> Result<Prepared, Error> {

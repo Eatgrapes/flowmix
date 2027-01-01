@@ -42,8 +42,10 @@
 //!
 //! The DSP path estimates tempo, meter and phrase boundaries, compares beat
 //! patterns and harmony, and attenuates competing foreground sounds using
-//! stereo and spectral cues. It can bring a repeating incoming drum attack
-//! into a sparse final bar. Foreground estimates can include centered instruments.
+//! stereo and spectral cues. A recurring incoming beat can take over the bass
+//! before the closing vocal fades. In a sparse final bar the mixer can borrow
+//! a verified repeating bass pattern from the next track. Foreground estimates
+//! can include centered instruments.
 //! Host beat grids, vocal/drum stems and timed lyrics can guide planning.
 //!
 //! [`Engine::set_min_score`] optionally requires a minimum quality score.

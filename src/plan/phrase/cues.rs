@@ -226,3 +226,20 @@ pub(super) fn conflicts(
         .map(|&(i, offset)| beats[i].saturating_sub(offset))
         .collect()
 }
+
+// Change bass lines on a bar where the incoming pulse can carry the mix.
+// An isolated kick or a sustained low note isn't enough evidence.
+pub(super) fn bass_entry(pulses: &[Pulse], meter: usize) -> Option<usize> {
+    let driving = |bar: &[Pulse]| {
+        let hits = bar
+            .iter()
+            .filter(|p| p.low > 0.32 && p.attack > 0.42 && p.rms > 0.01)
+            .count();
+        hits * 3 >= meter * 2
+    };
+    let bars = pulses
+        .rchunks_exact(meter)
+        .take_while(|bar| driving(bar))
+        .count();
+    (bars >= 2).then_some(pulses.len() - bars * meter)
+}

@@ -173,8 +173,12 @@ impl Reference {
         if let Layer::Phrase(blend) = &plan.layer {
             let beats = &blend.beats;
             let end = beats.len() - 1;
-            let last = mean_square(&audio[beats[end - 1] * channels..beats[end] * channels]);
-            let step = difference_db(last, blend.arrival_rms.powi(2));
+            let at = beats[end] * channels;
+            let last = &audio[beats[end - 1] * channels..at];
+            let arrival = audio[at..]
+                .get(..last.len())
+                .map_or(blend.arrival_rms.powi(2), mean_square);
+            let step = difference_db(mean_square(last), arrival);
             penalty += (step - 2.0).clamp(0.0, 12.0) * 0.018;
         }
         self.score(plan, worst, penalty)
